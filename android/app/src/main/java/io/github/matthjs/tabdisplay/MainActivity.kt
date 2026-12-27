@@ -41,6 +41,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private lateinit var finder: Finder
     private lateinit var touch: Touch
+    private lateinit var penPath: PenPath
     private lateinit var wifiLock: WifiManager.WifiLock
     private val lock = Any()
 
@@ -59,6 +60,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         super.onCreate(state)
         buildViews()
         touch = Touch(video)
+        penPath = PenPath(
+            video,
+            show = { x, y, time -> synchronized(lock) { worker }?.pointer?.pen(x, y, time) },
+            pretend = { x, y ->
+                synchronized(lock) { worker }?.takeIf { it.connection > 0 && it.wantsTouch }?.let { touch.hover(it.connection, x, y) }
+            },
+        )
         useFastestScreenMode()
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         finder = Finder(this, getPreferences(MODE_PRIVATE))
@@ -180,9 +188,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val c = w.connection
         if (c <= 0 || !w.wantsTouch || veil.visibility == View.VISIBLE) return false
         w.awake?.used()
-        val pen = e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER && e.actionMasked != MotionEvent.ACTION_HOVER_EXIT
         // First, so a slow connection can't hold it up.
-        if (pen) w.pointer?.pen((e.x - video.left) / video.width, (e.y - video.top) / video.height, e.eventTime)
+        if (e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER) penPath.event(e)
         touch.send(c, e)
         return true
     }

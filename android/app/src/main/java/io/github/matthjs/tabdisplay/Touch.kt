@@ -1,5 +1,6 @@
 package io.github.matthjs.tabdisplay
 
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import java.nio.ByteBuffer
@@ -34,6 +35,15 @@ class Touch(private val video: View) {
             else -> return
         }
         if (out.position() > 0) Native.input(connection, out, out.position())
+    }
+
+    /** A hovering pen that the tablet can't sense for a moment. */
+    fun hover(connection: Long, x: Float, y: Float) {
+        out.clear()
+        out.put(PEN.toByte()).put(HOVER.toByte()).put(0).put(0)
+        out.putFloat(x).putFloat(y).putFloat(0f).putFloat(0f).putFloat(0f)
+        out.putInt(SystemClock.uptimeMillis().toInt())
+        Native.input(connection, out, out.position())
     }
 
     private fun put(e: MotionEvent, p: Int, phase: Int, h: Int = -1) {

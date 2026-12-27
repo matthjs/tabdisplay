@@ -34,9 +34,14 @@ enum Input {
         case 3: type = right ? .rightMouseUp : .leftMouseUp
         default: type = .mouseMoved
         }
-        guard let e = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: place(display, x, y),
+        let to = place(display, x, y)
+        let from = CGEvent(source: nil)?.location ?? to
+        guard let e = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: to,
                               mouseButton: right ? .right : .left) else { return }
         e.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+        // Without a distance, macOS keeps the pointer hidden after typing.
+        e.setDoubleValueField(.mouseEventDeltaX, value: Double(to.x - from.x))
+        e.setDoubleValueField(.mouseEventDeltaY, value: Double(to.y - from.y))
         if let pen {
             // What a drawing tablet sends, so apps read pressure and tilt.
             e.setIntegerValueField(.mouseEventSubtype, value: tabletPoint)

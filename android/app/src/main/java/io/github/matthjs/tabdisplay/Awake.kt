@@ -44,7 +44,9 @@ class Awake(video: SurfaceView) {
     }
 
     private fun nudge() {
-        if (SystemClock.uptimeMillis() - usedAt > REST_AFTER_MS) return
+        // Movement keeps the screen awake by itself; extra changes would only
+        // make it fall behind.
+        if (SystemClock.uptimeMillis() - usedAt !in EVERY_MS..REST_AFTER_MS) return
         odd = !odd
         SurfaceControl.Transaction().use { it.setAlpha(layer, if (odd) FAINT * 2 else FAINT).apply() }
     }

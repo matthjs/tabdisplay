@@ -65,6 +65,8 @@ The first time you touch the tablet, macOS asks you to allow TabDisplay under **
 | Pen | Moves the pointer while hovering, draws with pressure and tilt |
 | Pen with its side button held | Right-click |
 
+Tablets only sense a pen up to about a centimeter away. If yours drops out for a moment while it moves, the pointer glides on and catches up when the pen is back.
+
 Fingers are ignored while the pen is in use, so your palm can rest on the screen.
 
 ## Security
