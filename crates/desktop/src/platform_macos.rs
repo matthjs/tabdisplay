@@ -1,7 +1,7 @@
 //! Safe wrappers around the Swift layer in native/macos.
 
 use super::StreamParams;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -32,8 +32,58 @@ unsafe extern "C" {
         error: *mut i32,
     ) -> Ptr;
     fn td_stream_slot_free(s: Ptr);
+    fn td_stream_set_bitrate(s: Ptr, bitrate: u32);
     fn td_stream_keyframe(s: Ptr);
     fn td_stream_stop(s: Ptr);
+
+    // Bonjour, from libSystem.
+    #[allow(clippy::too_many_arguments)]
+    fn DNSServiceRegister(
+        service: *mut Ptr,
+        flags: u32,
+        interface: u32,
+        name: *const c_char,
+        kind: *const c_char,
+        domain: *const c_char,
+        host: *const c_char,
+        port_be: u16,
+        txt_len: u16,
+        txt: *const u8,
+        callback: *const c_void,
+        context: Ptr,
+    ) -> i32;
+    fn DNSServiceRefDeallocate(service: Ptr);
+}
+
+/// Announces this computer on the local network until dropped.
+pub struct Advert(Ptr);
+
+// The system's DNS-SD client allows use from any one thread at a time.
+unsafe impl Send for Advert {}
+
+impl Advert {
+    pub fn new(port: u16, id: &str) -> Option<Self> {
+        let kind = CString::new("_tabdisplay._tcp").unwrap();
+        let entry = format!("id={id}");
+        let mut txt = vec![entry.len() as u8];
+        txt.extend_from_slice(entry.as_bytes());
+        let mut service = std::ptr::null_mut();
+        let null = std::ptr::null();
+        // No name: the system uses the computer's own and resolves clashes.
+        let error = unsafe {
+            DNSServiceRegister(
+                &mut service, 0, 0, null, kind.as_ptr(), null, null, port.to_be(),
+                txt.len() as u16, txt.as_ptr(), std::ptr::null(), std::ptr::null_mut(),
+            )
+        };
+        (error == 0).then_some(Self(service))
+    }
+}
+
+impl Drop for Advert {
+    fn drop(&mut self) {
+        unsafe { DNSServiceRefDeallocate(self.0) }
+    }
 }
 
 pub fn screen_permission(ask: bool) -> bool {
@@ -121,6 +171,10 @@ impl Stream {
 
     pub fn slot_free(&self) {
         unsafe { td_stream_slot_free(self.raw) }
+    }
+
+    pub fn set_bitrate(&self, bitrate: u32) {
+        unsafe { td_stream_set_bitrate(self.raw, bitrate) }
     }
 
     pub fn keyframe(&self) {

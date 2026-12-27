@@ -1,4 +1,4 @@
-//! Wire format: a fixed 24-byte little-endian header followed by a payload.
+//! Messages inside the encrypted channel (see `secure`): a fixed 24-byte little-endian header followed by a payload.
 //!
 //! | offset | size | field                                   |
 //! |--------|------|-----------------------------------------|
@@ -9,9 +9,9 @@
 //! | 8      | 8    | sequence number                         |
 //! | 16     | 8    | timestamp, microseconds, sender's clock |
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const HEADER_LEN: usize = 24;
 pub const TOKEN_LEN: usize = 32;
 /// Upper bound for one encoded frame.
@@ -25,7 +25,6 @@ pub const FLAG_KEYFRAME: u8 = 1;
 pub enum Kind {
     Hello = 1,
     Welcome = 2,
-    Reject = 3,
     Display = 4,
     Config = 5,
     Video = 6,
@@ -44,7 +43,6 @@ impl Kind {
         Some(match v {
             1 => Hello,
             2 => Welcome,
-            3 => Reject,
             4 => Display,
             5 => Config,
             6 => Video,
@@ -107,21 +105,6 @@ impl Header {
     }
 }
 
-/// Writes a header and payload, filling in the header's length.
-pub fn write_message(w: &mut impl Write, mut header: Header, payload: &[u8]) -> io::Result<()> {
-    header.len = u32::try_from(payload.len()).map_err(|_| bad("message too large"))?;
-    // One write for small messages, so they leave in one packet.
-    if payload.len() <= MAX_CONTROL {
-        let mut b = Vec::with_capacity(HEADER_LEN + payload.len());
-        b.extend_from_slice(&header.encode());
-        b.extend_from_slice(payload);
-        w.write_all(&b)
-    } else {
-        w.write_all(&header.encode())?;
-        w.write_all(payload)
-    }
-}
-
 pub fn read_payload(r: &mut impl Read, header: &Header) -> io::Result<Vec<u8>> {
     let mut b = vec![0u8; header.len as usize];
     r.read_exact(&mut b)?;
@@ -164,43 +147,6 @@ impl DisplayInfo {
         }
         Ok(d)
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Hello {
-    pub version: u16,
-    pub token: [u8; TOKEN_LEN],
-    pub display: DisplayInfo,
-}
-
-impl Hello {
-    pub const LEN: usize = 2 + TOKEN_LEN + DisplayInfo::LEN;
-
-    pub fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(Self::LEN);
-        b.extend_from_slice(&self.version.to_le_bytes());
-        b.extend_from_slice(&self.token);
-        b.extend_from_slice(&self.display.encode());
-        b
-    }
-
-    pub fn decode(b: &[u8]) -> io::Result<Self> {
-        if b.len() < Self::LEN {
-            return Err(bad("short hello"));
-        }
-        Ok(Self {
-            version: u16::from_le_bytes([b[0], b[1]]),
-            token: b[2..2 + TOKEN_LEN].try_into().unwrap(),
-            display: DisplayInfo::decode(&b[2 + TOKEN_LEN..])?,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum RejectReason {
-    Version = 1,
-    Token = 2,
 }
 
 /// Video stream parameters. `parameter_sets` is Annex B VPS/SPS/PPS.
@@ -313,8 +259,7 @@ mod tests {
     #[test]
     fn payloads_round_trip() {
         let d = DisplayInfo { width: 2560, height: 1600, dpi: 274, refresh_hz: 120 };
-        let h = Hello { version: VERSION, token: [7; TOKEN_LEN], display: d };
-        assert_eq!(Hello::decode(&h.encode()).unwrap(), h);
+        assert_eq!(DisplayInfo::decode(&d.encode()).unwrap(), d);
         let c = StreamConfig { width: 1600, height: 2560, fps: 120, parameter_sets: vec![0, 0, 0, 1, 64] };
         assert_eq!(StreamConfig::decode(&c.encode()).unwrap(), c);
         let s = ClientSettings { overlay: true, orientation: Orientation::Portrait };

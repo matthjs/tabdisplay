@@ -71,6 +71,10 @@ final class Encoder {
         if status != noErr { done(nil) }
     }
 
+    func setBitrate(_ bitrate: Int) {
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
+    }
+
     /// Waits for frames in progress. No callback runs after this returns.
     func finish() {
         VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)

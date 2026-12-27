@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Process
 import android.util.Log
@@ -33,6 +34,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var message: TextView
     private lateinit var statsView: TextView
 
+    private lateinit var finder: Finder
+    private lateinit var wifiLock: WifiManager.WifiLock
     private val lock = Any()
     private var worker: Worker? = null
     @Volatile private var token: ByteArray? = null
@@ -44,6 +47,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         buildViews()
         useFastestScreenMode()
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        finder = Finder(this, getPreferences(MODE_PRIVATE))
+        wifiLock = getSystemService(WifiManager::class.java)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "TabDisplay:stream")
+            .apply { setReferenceCounted(false) }
         token = parseToken(getPreferences(MODE_PRIVATE).getString("token", null))
         readToken(intent)
         say(if (token == null) getString(R.string.first_run) else getString(R.string.waiting))
@@ -51,15 +58,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        readToken(intent)
+        if (readToken(intent)) synchronized(lock) { worker }?.usbReady()
     }
 
     /** The desktop passes a secret when it starts this app over USB. */
-    private fun readToken(intent: Intent?) {
+    private fun readToken(intent: Intent?): Boolean {
         val text = intent?.getStringExtra("token")
-        val new = parseToken(text) ?: return
+        val new = parseToken(text) ?: return false
         token = new
         getPreferences(MODE_PRIVATE).edit().putString("token", text).apply()
+        return true
     }
 
     private fun parseToken(s: String?): ByteArray? {
@@ -188,6 +196,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private inner class Worker(private val surface: Surface) {
         @Volatile private var running = true
         @Volatile private var connection = 0L
+        @Volatile private var onWifi = false
         private var decoder: Decoder? = null
         private lateinit var thread: Thread
 
@@ -197,7 +206,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 while (running) {
                     connectOnce()
                     try {
-                        Thread.sleep(400)
+                        Thread.sleep(250)
                     } catch (_: InterruptedException) {
                     }
                 }
@@ -209,6 +218,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             connection.let { if (it > 0) Native.close(it) }
             thread.interrupt()
             thread.join(1500)
+            finder.stop()
+        }
+
+        /** The cable was plugged in: move over from Wi-Fi, which is slower. */
+        fun usbReady() {
+            val c = connection
+            if (c > 0 && onWifi) thread(name = "td-switch") { Native.close(c) }
         }
 
         fun sizeChanged(s: Size) {
@@ -224,7 +240,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val key = token ?: return
             val s = size
             if (s.w == 0) return
-            val c = Native.connect(PORT, key, s.w, s.h, dpi(), maxRefreshRate())
+            finder.start(key)
+            var c = Native.connect("127.0.0.1", USB_PORT, key, s.w, s.h, dpi(), maxRefreshRate())
+            onWifi = c == 0L
+            if (onWifi) {
+                val a = finder.address
+                val ip = a?.address?.hostAddress
+                if (ip != null) c = Native.connect(ip, a.port, key, s.w, s.h, dpi(), maxRefreshRate())
+            }
             if (c <= 0) {
                 val text = when (c) {
                     0L -> R.string.waiting
@@ -235,6 +258,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 return
             }
             connection = c
+            // Searching uses the radio, which would interrupt the stream.
+            finder.stop()
+            if (onWifi) wifiLock.acquire()
+            if (!running) Native.close(c)
             if (size != s) sizeChanged(size)
             ui {
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -246,6 +273,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 Log.w("TabDisplay", "session ended", e)
             } finally {
                 connection = 0
+                if (wifiLock.isHeld) wifiLock.release()
                 decoder?.release()
                 decoder = null
                 Native.close(c)
@@ -305,6 +333,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private companion object {
-        const val PORT = 27270
+        const val USB_PORT = 27270
     }
 }

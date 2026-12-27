@@ -1,24 +1,42 @@
 //! Runs a real host and client against each other over loopback.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
 use tabdisplay_core::client::{Client, ConnectError, Incoming};
-use tabdisplay_core::host::{listen, HostConfig, HostEvent, Session};
+use tabdisplay_core::host::{Host, HostConfig, HostEvent, Listener, Session};
 use tabdisplay_core::protocol::*;
+use tabdisplay_core::secure::{self, RejectReason, Token};
+use tabdisplay_core::Link;
 
 const TOKEN: [u8; TOKEN_LEN] = [42; TOKEN_LEN];
 const DISPLAY: DisplayInfo = DisplayInfo { width: 2560, height: 1600, dpi: 274, refresh_hz: 120 };
 
-fn host(max_in_flight: usize) -> (u16, Receiver<HostEvent>) {
+struct Rig {
+    host: Host,
+    listener: Listener,
+    rx: Receiver<HostEvent>,
+}
+
+impl Rig {
+    fn addr(&self) -> SocketAddr {
+        ([127, 0, 0, 1], self.listener.port()).into()
+    }
+
+    fn connect(&self, token: Token) -> Result<Arc<Client>, ConnectError> {
+        Client::connect(self.addr(), &token, DISPLAY)
+    }
+}
+
+fn rig(link: Link, max: usize) -> Rig {
     let (tx, rx) = channel();
-    let port = listen(HostConfig { port: 0, token: TOKEN, max_in_flight, max_encoding: max_in_flight }, move |e| {
+    let host = Host::new(HostConfig { token: TOKEN, max_in_flight: max, max_in_flight_wifi: max, max_encoding: max }, move |e| {
         let _ = tx.send(e);
-    })
-    .unwrap();
-    (port, rx)
+    });
+    let listener = host.listen(link, 0).unwrap();
+    Rig { host, listener, rx }
 }
 
 fn wait<T>(rx: &Receiver<HostEvent>, f: impl Fn(HostEvent) -> Option<T>) -> T {
@@ -41,9 +59,10 @@ fn connected(rx: &Receiver<HostEvent>) -> Arc<Session> {
 
 #[test]
 fn streams_video_and_frees_slots() {
-    let (port, rx) = host(1);
-    let c = Client::connect(port, TOKEN, DISPLAY).unwrap();
-    let s = connected(&rx);
+    let rig = rig(Link::Usb, 1);
+    let rx = &rig.rx;
+    let c = rig.connect(TOKEN).unwrap();
+    let s = connected(rx);
     let config = StreamConfig { width: 2560, height: 1600, fps: 120, parameter_sets: vec![1, 2, 3] };
     s.send_config(&config);
     assert!(s.begin_frame(false));
@@ -59,10 +78,10 @@ fn streams_video_and_frees_slots() {
     assert!(got == frame);
 
     c.decoded(1, 4000).unwrap();
-    wait(&rx, |e| matches!(e, HostEvent::SlotFree(_)).then_some(()));
+    wait(rx, |e| matches!(e, HostEvent::SlotFree(_)).then_some(()));
     assert!(s.begin_frame(true));
     c.rendered(1, 0).unwrap();
-    let r = wait(&rx, |e| match e {
+    let r = wait(rx, |e| match e {
         HostEvent::Report(_, r) if r.rendered > 0 => Some(r),
         _ => None,
     });
@@ -72,8 +91,9 @@ fn streams_video_and_frees_slots() {
 
 #[test]
 fn rejects_wrong_token() {
-    let (port, rx) = host(3);
-    match Client::connect(port, [1; TOKEN_LEN], DISPLAY) {
+    let rig = rig(Link::Usb, 3);
+    let rx = &rig.rx;
+    match rig.connect([1; TOKEN_LEN]) {
         Err(ConnectError::Rejected(r)) => assert_eq!(r, RejectReason::Token as u8),
         _ => panic!("must be rejected"),
     }
@@ -82,21 +102,23 @@ fn rejects_wrong_token() {
 
 #[test]
 fn survives_garbage_and_silent_peers() {
-    let (port, rx) = host(3);
-    let _silent = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let mut junk = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let rig = rig(Link::Usb, 3);
+    let rx = &rig.rx;
+    let _silent = TcpStream::connect(rig.addr()).unwrap();
+    let mut junk = TcpStream::connect(rig.addr()).unwrap();
     junk.write_all(&[0xFF; 4096]).unwrap();
     let _ = junk.read(&mut [0; 16]);
-    let _c = Client::connect(port, TOKEN, DISPLAY).unwrap();
-    connected(&rx);
+    let _c = rig.connect(TOKEN).unwrap();
+    connected(rx);
 }
 
 #[test]
 fn new_connection_replaces_old_and_rotation_is_reported() {
-    let (port, rx) = host(3);
-    let a = Client::connect(port, TOKEN, DISPLAY).unwrap();
-    let first = connected(&rx);
-    let b = Client::connect(port, TOKEN, DISPLAY).unwrap();
+    let rig = rig(Link::Usb, 3);
+    let rx = &rig.rx;
+    let a = rig.connect(TOKEN).unwrap();
+    let first = connected(rx);
+    let b = rig.connect(TOKEN).unwrap();
     let mut second = 0;
     let mut gone = 0;
     while second == 0 || gone == 0 {
@@ -110,7 +132,7 @@ fn new_connection_replaces_old_and_rotation_is_reported() {
     assert!(a.next().is_err());
     let portrait = DisplayInfo { width: 1600, height: 2560, ..DISPLAY };
     b.send_display(portrait).unwrap();
-    let got = wait(&rx, |e| match e {
+    let got = wait(rx, |e| match e {
         HostEvent::Display(id, d) => Some((id, d)),
         _ => None,
     });
@@ -119,13 +141,61 @@ fn new_connection_replaces_old_and_rotation_is_reported() {
 
 #[test]
 fn reports_disconnect() {
-    let (port, rx) = host(3);
-    let c = Client::connect(port, TOKEN, DISPLAY).unwrap();
-    let s = connected(&rx);
+    let rig = rig(Link::Usb, 3);
+    let rx = &rig.rx;
+    let c = rig.connect(TOKEN).unwrap();
+    let s = connected(rx);
     c.close();
-    let id = wait(&rx, |e| match e {
+    let id = wait(rx, |e| match e {
         HostEvent::Disconnected(id) => Some(id),
         _ => None,
     });
     assert_eq!(id, s.id);
+}
+
+#[test]
+fn a_replayed_handshake_cannot_take_over() {
+    let rig = rig(Link::Wifi, 3);
+    let rx = &rig.rx;
+    let real = rig.connect(TOKEN).unwrap();
+    let s = connected(rx);
+    // Completes the handshake but never proves it can decrypt.
+    let mut fake = TcpStream::connect(rig.addr()).unwrap();
+    secure::connect(&mut fake, &TOKEN).unwrap().unwrap();
+    fake.write_all(&[32, 0]).unwrap();
+    fake.write_all(&[7; 32]).unwrap();
+    s.send_stats("still here");
+    assert_eq!(real.next().unwrap(), Incoming::Stats("still here".into()));
+    while let Ok(e) = rx.recv_timeout(Duration::from_millis(100)) {
+        assert!(!matches!(e, HostEvent::Connected(..) | HostEvent::Disconnected(_)));
+    }
+}
+
+#[test]
+fn forgetting_tablets_disconnects_and_unpairs() {
+    let rig = rig(Link::Wifi, 3);
+    let _c = rig.connect(TOKEN).unwrap();
+    connected(&rig.rx);
+    rig.host.disconnect(Some(Link::Usb));
+    rig.host.set_token([9; TOKEN_LEN]);
+    wait(&rig.rx, |e| matches!(e, HostEvent::Disconnected(_)).then_some(()));
+    assert!(matches!(rig.connect(TOKEN), Err(ConnectError::Rejected(_))));
+    assert!(rig.connect([9; TOKEN_LEN]).is_ok());
+}
+
+#[test]
+fn dropping_a_listener_closes_its_port() {
+    let rig = rig(Link::Wifi, 3);
+    let addr = rig.addr();
+    drop(rig.listener);
+    assert!(TcpStream::connect(addr).is_err());
+}
+
+#[test]
+fn only_wifi_adapts_its_bitrate() {
+    for (link, want) in [(Link::Usb, 100), (Link::Wifi, 40)] {
+        let rig = rig(link, 3);
+        let _c = rig.connect(TOKEN).unwrap();
+        assert_eq!(connected(&rig.rx).choose_bitrate(100_000_000), want * 1_000_000);
+    }
 }

@@ -1,25 +1,31 @@
 # TabDisplay
 
-Use an Android tablet as a fast second screen for your Mac over USB-C.
+Use an Android tablet as a fast second screen for your Mac, over USB-C or Wi-Fi.
 
 - **A real extra monitor.** Arrange it in System Settings like any other, or mirror your main screen.
 - **120 Hz** with hardware encoding and decoding. Frames are never queued: when something falls behind, TabDisplay skips to the newest picture.
 - **Rotates with the tablet**, to a real portrait or landscape desktop.
 - **Plug in and go.** The Mac app installs the tablet app, connects, and reconnects if the cable is bumped.
+- **Wi-Fi without setup.** Plugging the cable in once pairs the tablet. After that it finds your Mac by itself, and moves to USB whenever you plug it in.
+- **Encrypted**, over Wi-Fi and USB alike.
 - **Idle means idle.** When nothing on the screen changes, no video is sent.
 
-Built and tested with a Galaxy Tab S9 on Android 16 and an Apple silicon Mac. Windows, Linux, touch, pen and Wi-Fi are planned.
+Built and tested with a Galaxy Tab S9 on Android 16 and an Apple silicon Mac. Windows, Linux, touch and pen are planned.
 
 ## Speed
 
-Measured on an M5 Pro Mac and a Galaxy Tab S9, scrolling full-screen text at 2560 × 1600:
+Measured on an M5 Pro Mac and a Galaxy Tab S9 in landscape, scrolling full-screen text at 2560 × 1600. Delay runs from a frame being ready on the Mac to the tablet showing it.
 
-| | |
-|---|---|
-| Frame rate | 117–118 fps |
-| Delay, from a frame being ready on the Mac to the tablet showing it | 17.5 ms typical, under 20 ms for 95% of frames |
+| | USB-C | Wi-Fi (5 GHz, strong signal) |
+|---|---|---|
+| Frames shown per second | 94–109 | about 105 |
+| Typical delay | 21 ms | 27 ms |
+| Delay for 95% of frames | under 28 ms | under 41 ms |
 
-About 8 ms of that is encoding and 6 ms decoding. The delay is measured in software up to the tablet's display system, so it leaves out the panel itself. When the whole picture changes at once, a USB 2 cable skips around 10 frames; a USB 3 cable should shorten that.
+- Portrait is about 3 ms faster, because the tablet decodes it faster.
+- The delay is measured in software up to the tablet's display system, so it leaves out the panel itself.
+- Wi-Fi varies with the network, and the picture quality adapts to it. USB is steadier.
+- When the whole picture changes at once, a USB 2 cable skips around 10 frames; a USB 3 cable should shorten that.
 
 ## Set up
 
@@ -31,19 +37,22 @@ You need macOS 14 or later on Apple silicon, Android 11 or later, and Android's 
 4. Connect the cable and tap **Allow** on the tablet.
 5. Allow **Screen Recording** for TabDisplay on the Mac when asked.
 
+The tablet is now paired. For Wi-Fi, connect both to the same network and open TabDisplay on the tablet. Wi-Fi doesn't need USB debugging, so you can turn that off and Auto Blocker back on until you next want to use the cable.
+
 Everything else is in the menu bar icon: text size, refresh rate, quality, rotation lock and a performance display.
 
 ## Security
 
-- The stream only uses the loopback address at each end of the USB cable, so it can't be reached from the network.
-- The tablet proves itself with a random secret that the Mac app hands over through `adb`. The secret is sent as is over the loopback connection, so don't rely on it if you have untrusted apps on the tablet.
+- Every connection is encrypted and authenticated with [Noise](https://noiseprotocol.org) (`NNpsk0`, AES-256-GCM), using a random secret that the Mac app hands to the tablet through `adb`. Only paired tablets can connect.
+- The secret stays the same until you choose **Forget paired tablets**, which unpairs all of them.
+- With **Allow Wi-Fi** on, TabDisplay listens on port 27271 and announces the Mac on the local network. Turn it off to accept USB only.
 - USB debugging gives a computer you approve broad control of the tablet. Turn it off when you don't need it.
 
 ## How it works
 
 | Folder | What it does |
 |---|---|
-| `crates/core` | Protocol, sessions, flow control and statistics, shared by both ends |
+| `crates/core` | Protocol, encryption, sessions, flow control and statistics, shared by both ends |
 | `crates/desktop` | The menu bar app: settings, tablet setup, session control |
 | `crates/android` | Makes the core available to the tablet app |
 | `native/macos` | Virtual display, screen capture and video encoding, in Swift |

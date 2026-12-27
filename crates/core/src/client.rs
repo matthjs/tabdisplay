@@ -1,13 +1,17 @@
 //! The tablet end of a session.
 
 use crate::protocol::*;
-use std::io::{self, Read};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
+use crate::secure::{self, SecureReader, SecureWriter, Token};
+use std::io::{self, BufReader, Read};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// The USB tunnel can accept a connection after the cable is gone. A computer
+/// that is really there answers at once, so give up early and try Wi-Fi.
+const USB_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
 const PEER_TIMEOUT: Duration = Duration::from_secs(4);
 const PING_EVERY: Duration = Duration::from_secs(1);
 
@@ -33,31 +37,30 @@ pub enum Incoming {
 }
 
 pub struct Client {
-    reader: Mutex<TcpStream>,
-    writer: Mutex<TcpStream>,
+    reader: Mutex<SecureReader<BufReader<TcpStream>>>,
+    writer: Mutex<SecureWriter<TcpStream>>,
     socket: TcpStream,
     epoch: Instant,
 }
 
 impl Client {
-    pub fn connect(port: u16, token: [u8; TOKEN_LEN], display: DisplayInfo) -> Result<Arc<Self>, ConnectError> {
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    pub fn connect(addr: SocketAddr, token: &Token, display: DisplayInfo) -> Result<Arc<Self>, ConnectError> {
         let mut s = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
         s.set_nodelay(true)?;
-        s.set_read_timeout(Some(PEER_TIMEOUT))?;
+        s.set_read_timeout(Some(if addr.ip().is_loopback() { USB_HANDSHAKE_TIMEOUT } else { CONNECT_TIMEOUT }))?;
         s.set_write_timeout(Some(PEER_TIMEOUT))?;
-        let hello = Hello { version: VERSION, token, display };
-        write_message(&mut s, Header::new(Kind::Hello), &hello.encode())?;
-        let h = Header::read(&mut s)?;
-        let payload = if h.kind == Kind::Video { Vec::new() } else { read_payload(&mut s, &h)? };
-        match h.kind {
-            Kind::Welcome => {}
-            Kind::Reject => return Err(ConnectError::Rejected(payload.first().copied().unwrap_or(0))),
-            _ => return Err(bad("unexpected reply to hello").into()),
+        crate::priority::raise_socket(&s);
+        let keys = secure::connect(&mut s, token)?.map_err(ConnectError::Rejected)?;
+        let mut writer = keys.writer(s.try_clone()?);
+        let mut reader = keys.reader(BufReader::with_capacity(256 * 1024, s.try_clone()?));
+        writer.send(Header::new(Kind::Hello), &display.encode())?;
+        if Header::read(&mut reader)?.kind != Kind::Welcome {
+            return Err(bad("unexpected reply to hello").into());
         }
+        s.set_read_timeout(Some(PEER_TIMEOUT))?;
         let client = Arc::new(Self {
-            reader: Mutex::new(s.try_clone()?),
-            writer: Mutex::new(s.try_clone()?),
+            reader: Mutex::new(reader),
+            writer: Mutex::new(writer),
             socket: s,
             epoch: Instant::now(),
         });
@@ -130,7 +133,7 @@ impl Client {
     }
 
     fn send(&self, h: Header, payload: &[u8]) -> io::Result<()> {
-        write_message(&mut *self.writer.lock().unwrap(), h, payload)
+        self.writer.lock().unwrap().send(h, payload)
     }
 }
 

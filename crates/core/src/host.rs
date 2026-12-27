@@ -1,12 +1,16 @@
 //! The desktop end: accepts a tablet, authenticates it and streams video to it.
 
 use crate::flow::FlowControl;
+use crate::priority;
 use crate::protocol::*;
+use crate::rate::RateControl;
+use crate::secure::{self, SecureReader, SecureWriter, Token};
 use crate::stats::{Report, StatsWindow};
+use crate::Link;
 use std::collections::VecDeque;
 use std::io::{self, BufReader};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -16,6 +20,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The tablet pings every second, so silence this long means it is gone.
 const PEER_TIMEOUT: Duration = Duration::from_secs(4);
 const TICK: Duration = Duration::from_secs(1);
+/// Unauthenticated connections allowed at once, so strangers on the network
+/// can't use up threads.
+const MAX_HANDSHAKES: usize = 8;
+/// Where Wi-Fi starts before anything is known about the network.
+const WIFI_START_BITRATE: u32 = 40_000_000;
 
 pub enum HostEvent {
     Connected(Arc<Session>, DisplayInfo),
@@ -24,6 +33,8 @@ pub enum HostEvent {
     KeyframeRequested(u64),
     /// A frame slot opened up, so a skipped frame can be sent now.
     SlotFree(u64),
+    /// The network can carry more or less than before.
+    Bitrate(u64, u32),
     Report(u64, Report),
     Disconnected(u64),
 }
@@ -38,12 +49,22 @@ enum Out {
 struct State {
     flow: FlowControl,
     stats: StatsWindow,
-    /// (sequence, capture time) of frames not yet shown.
-    pending: VecDeque<(u64, u64)>,
+    /// Frames not yet shown.
+    pending: VecDeque<Pending>,
+    /// Only for Wi-Fi; a cable's speed doesn't vary.
+    rate: Option<RateControl>,
+}
+
+struct Pending {
+    seq: u64,
+    captured: u64,
+    sent: u64,
+    bytes: usize,
 }
 
 pub struct Session {
     pub id: u64,
+    pub link: Link,
     socket: TcpStream,
     out: Sender<Out>,
     seq: AtomicU64,
@@ -102,7 +123,8 @@ impl Session {
         if data.len() > MAX_VIDEO {
             return self.frame_dropped();
         }
-        let captured = self.now_us().saturating_sub(age_us);
+        let sent = self.now_us();
+        let captured = sent.saturating_sub(age_us);
         let mut s = self.state.lock().unwrap();
         // Assigned under the lock so queue order always matches sequence order.
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -110,7 +132,7 @@ impl Session {
         s.stats.sent += 1;
         s.stats.bytes += data.len() as u64;
         s.stats.encode.push_us(age_us);
-        s.pending.push_back((seq, captured));
+        s.pending.push_back(Pending { seq, captured, sent, bytes: data.len() });
         if s.pending.len() > 240 {
             s.pending.pop_front();
         }
@@ -121,6 +143,11 @@ impl Session {
         let _ = self.out.send(Out::Message(h, data));
         drop(s);
         self.wake();
+    }
+
+    /// The bitrate to encode at, given the most the user wants.
+    pub fn choose_bitrate(&self, max: u32) -> u32 {
+        self.state.lock().unwrap().rate.as_mut().map_or(max, |r| r.set_max(max))
     }
 
     /// Announces a new stream. Must precede its first keyframe.
@@ -156,25 +183,31 @@ impl Session {
         match h.kind {
             Kind::Display => events(HostEvent::Display(self.id, DisplayInfo::decode(&payload)?)),
             Kind::Decoded => {
-                {
-                    let mut s = self.state.lock().unwrap();
+                let change = {
+                    let (now, mut s) = (self.now_us(), self.state.lock().unwrap());
+                    let s = &mut *s;
                     s.flow.decoded(h.seq, Instant::now());
                     s.stats.decode.push_us(h.time_us);
-                }
+                    s.pending.iter().find(|p| p.seq == h.seq).and_then(|p| {
+                        let transit = now.saturating_sub(p.sent).saturating_sub(h.time_us);
+                        s.stats.network.push_us(transit);
+                        s.rate.as_mut()?.delivered(transit, p.bytes, Instant::now())
+                    })
+                };
                 self.wake();
+                if let Some(bitrate) = change {
+                    events(HostEvent::Bitrate(self.id, bitrate));
+                }
             }
             Kind::Rendered => {
                 // `time_us` is how long the tablet held the report back.
                 let shown = self.now_us().saturating_sub(h.time_us);
                 let mut s = self.state.lock().unwrap();
-                while let Some(&(seq, captured)) = s.pending.front() {
-                    if seq > h.seq {
-                        break;
-                    }
-                    s.pending.pop_front();
-                    if seq == h.seq {
+                while s.pending.front().is_some_and(|p| p.seq <= h.seq) {
+                    let p = s.pending.pop_front().unwrap();
+                    if p.seq == h.seq {
                         s.stats.rendered += 1;
-                        s.stats.total.push_us(shown.saturating_sub(captured));
+                        s.stats.total.push_us(shown.saturating_sub(p.captured));
                     }
                 }
             }
@@ -191,101 +224,186 @@ impl Session {
 }
 
 pub struct HostConfig {
-    pub port: u16,
-    pub token: [u8; TOKEN_LEN],
-    /// Most frames allowed between capture and decode.
+    pub token: Token,
+    /// Most frames allowed between capture and decode, over USB and Wi-Fi.
     pub max_in_flight: usize,
+    pub max_in_flight_wifi: usize,
     /// Most of those allowed inside the encoder.
     pub max_encoding: usize,
 }
 
-/// Listens on loopback only. USB traffic arrives through adb's tunnel, so the
-/// stream is never reachable from the network.
-pub fn listen(config: HostConfig, events: impl Fn(HostEvent) + Send + Sync + 'static) -> io::Result<u16> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))?;
-    let port = listener.local_addr()?.port();
-    let events: EventSink = Arc::new(events);
-    let config = Arc::new(config);
-    let current: Arc<Mutex<Option<Arc<Session>>>> = Arc::default();
-    let ids = Arc::new(AtomicU64::new(0));
-    thread::Builder::new().name("td-accept".into()).spawn(move || {
-        for socket in listener.incoming() {
-            let Ok(socket) = socket else {
-                thread::sleep(Duration::from_millis(100));
-                continue;
-            };
-            let (config, events, current, ids) = (config.clone(), events.clone(), current.clone(), ids.clone());
-            // A thread per connection, so a silent peer can't block the next.
-            let _ = thread::Builder::new().name("td-session".into()).spawn(move || {
-                let _ = run_session(socket, &config, events, &current, &ids);
-            });
-        }
-    })?;
-    Ok(port)
-}
-
-fn same_token(a: &[u8; TOKEN_LEN], b: &[u8; TOKEN_LEN]) -> bool {
-    a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
-}
-
-fn run_session(
-    socket: TcpStream,
-    config: &HostConfig,
+struct Shared {
+    config: HostConfig,
+    token: Mutex<Token>,
     events: EventSink,
-    current: &Mutex<Option<Arc<Session>>>,
-    ids: &AtomicU64,
-) -> io::Result<()> {
+    current: Mutex<Option<Arc<Session>>>,
+    ids: AtomicU64,
+    handshakes: AtomicUsize,
+}
+
+/// Accepts tablets on any number of listeners. One tablet streams at a time.
+#[derive(Clone)]
+pub struct Host(Arc<Shared>);
+
+/// Stops listening when dropped. Connected sessions carry on.
+pub struct Listener {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Listener {
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Wakes the accept call, then waits for it to release the port.
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.addr.port()));
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok() {
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+impl Host {
+    pub fn new(config: HostConfig, events: impl Fn(HostEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(Shared {
+            token: Mutex::new(config.token),
+            config,
+            events: Arc::new(events),
+            current: Mutex::default(),
+            ids: AtomicU64::new(0),
+            handshakes: AtomicUsize::new(0),
+        }))
+    }
+
+    /// USB listens on loopback only, where adb's tunnel ends.
+    pub fn listen(&self, link: Link, port: u16) -> io::Result<Listener> {
+        let ip = match link {
+            Link::Usb => Ipv4Addr::LOCALHOST,
+            Link::Wifi => Ipv4Addr::UNSPECIFIED,
+        };
+        let listener = TcpListener::bind((ip, port))?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shared, stopped) = (self.0.clone(), stop.clone());
+        let thread = thread::Builder::new().name("td-accept".into()).spawn(move || {
+            for socket in listener.incoming() {
+                if stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                let Ok(socket) = socket else {
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                if shared.handshakes.fetch_add(1, Ordering::AcqRel) >= MAX_HANDSHAKES {
+                    shared.handshakes.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                // A thread per connection, so a silent peer can't block the next.
+                let s = shared.clone();
+                let spawned = thread::Builder::new().name("td-session".into()).spawn(move || {
+                    let ready = handshake(socket, &s);
+                    s.handshakes.fetch_sub(1, Ordering::AcqRel);
+                    if let Ok(peer) = ready {
+                        let _ = run_session(peer, link, &s);
+                    }
+                });
+                if spawned.is_err() {
+                    shared.handshakes.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        })?;
+        Ok(Listener { addr, stop, thread: Some(thread) })
+    }
+
+    /// Replaces the pairing secret, which disconnects and unpairs every tablet.
+    pub fn set_token(&self, token: Token) {
+        *self.0.token.lock().unwrap() = token;
+        self.disconnect(None);
+    }
+
+    /// Ends the current session, or only one using `link`.
+    pub fn disconnect(&self, link: Option<Link>) {
+        if let Some(s) = self.0.current.lock().unwrap().as_ref() {
+            if link.is_none_or(|l| l == s.link) {
+                s.close();
+            }
+        }
+    }
+}
+
+struct Peer {
+    socket: TcpStream,
+    reader: SecureReader<BufReader<TcpStream>>,
+    writer: SecureWriter<TcpStream>,
+    display: DisplayInfo,
+}
+
+fn handshake(mut socket: TcpStream, shared: &Shared) -> io::Result<Peer> {
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     socket.set_write_timeout(Some(PEER_TIMEOUT))?;
-    let mut reader = BufReader::new(socket.try_clone()?);
-    let mut writer = socket.try_clone()?;
-
+    priority::raise_socket(&socket);
+    let token = *shared.token.lock().unwrap();
+    let keys = secure::accept(&mut socket, &token)?;
+    let mut reader = keys.reader(BufReader::new(socket.try_clone()?));
+    let mut writer = keys.writer(socket.try_clone()?);
+    // Decrypting this proves the tablet is live and not a recording.
     let h = Header::read(&mut reader)?;
     if h.kind != Kind::Hello {
         return Err(bad("expected hello"));
     }
-    let hello = Hello::decode(&read_payload(&mut reader, &h)?)?;
-    let reject = if !same_token(&hello.token, &config.token) {
-        Some(RejectReason::Token)
-    } else if hello.version != VERSION {
-        Some(RejectReason::Version)
-    } else {
-        None
-    };
-    if let Some(reason) = reject {
-        return write_message(&mut writer, Header::new(Kind::Reject), &[reason as u8]);
-    }
-    write_message(&mut writer, Header::new(Kind::Welcome), &[])?;
+    let display = DisplayInfo::decode(&read_payload(&mut reader, &h)?)?;
+    writer.send(Header::new(Kind::Welcome), &[])?;
     socket.set_read_timeout(Some(PEER_TIMEOUT))?;
+    Ok(Peer { socket, reader, writer, display })
+}
 
+fn run_session(peer: Peer, link: Link, shared: &Shared) -> io::Result<()> {
+    priority::raise_thread();
+    let Peer { socket, mut reader, mut writer, display } = peer;
+    let events = shared.events.clone();
+    let max = match link {
+        Link::Usb => shared.config.max_in_flight,
+        Link::Wifi => shared.config.max_in_flight_wifi,
+    };
     let (tx, rx) = channel();
     let session = Arc::new(Session {
-        id: ids.fetch_add(1, Ordering::Relaxed) + 1,
+        id: shared.ids.fetch_add(1, Ordering::Relaxed) + 1,
+        link,
         socket,
         out: tx,
         seq: AtomicU64::new(0),
         epoch: Instant::now(),
         waiting: AtomicBool::new(false),
         state: Mutex::new(State {
-            flow: FlowControl::new(config.max_in_flight, config.max_encoding),
+            flow: FlowControl::new(max, shared.config.max_encoding),
             stats: StatsWindow::default(),
             pending: VecDeque::new(),
+            rate: (link == Link::Wifi).then(|| RateControl::new(WIFI_START_BITRATE, Instant::now())),
         }),
         events: events.clone(),
     });
     // The newest tablet wins, so a reconnect never waits for the old timeout.
-    if let Some(old) = current.lock().unwrap().replace(session.clone()) {
+    if let Some(old) = shared.current.lock().unwrap().replace(session.clone()) {
         old.close();
     }
     let write_thread = {
         let (session, events) = (session.clone(), events.clone());
         thread::Builder::new().name("td-send".into()).spawn(move || {
+            priority::raise_thread();
             write_loop(rx, &mut writer, &session, &events);
             session.close();
         })?
     };
-    events(HostEvent::Connected(session.clone(), hello.display));
+    events(HostEvent::Connected(session.clone(), display));
     let result = (|| loop {
         let h = Header::read(&mut reader)?;
         if h.kind == Kind::Video {
@@ -297,7 +415,7 @@ fn run_session(
     session.close();
     let _ = write_thread.join();
     {
-        let mut c = current.lock().unwrap();
+        let mut c = shared.current.lock().unwrap();
         if c.as_ref().is_some_and(|c| c.id == session.id) {
             *c = None;
         }
@@ -306,12 +424,12 @@ fn run_session(
     result
 }
 
-fn write_loop(rx: Receiver<Out>, writer: &mut TcpStream, session: &Session, events: &EventSink) {
+fn write_loop(rx: Receiver<Out>, writer: &mut SecureWriter<TcpStream>, session: &Session, events: &EventSink) {
     let mut window = Instant::now();
     loop {
         match rx.recv_timeout(TICK.saturating_sub(window.elapsed())) {
             Ok(Out::Message(h, payload)) => {
-                if write_message(writer, h, &payload).is_err() {
+                if writer.send(h, &payload).is_err() {
                     return;
                 }
             }

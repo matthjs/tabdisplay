@@ -128,6 +128,12 @@ final class Stream: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    func setBitrate(_ bitrate: Int) {
+        queue.async { [self] in
+            if !stopped { encoder.setBitrate(bitrate) }
+        }
+    }
+
     /// Resends the current picture as a keyframe, even if nothing is moving.
     func keyframe() {
         queue.async { [self] in

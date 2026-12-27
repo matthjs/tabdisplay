@@ -13,7 +13,7 @@ object Native {
         System.loadLibrary("tabdisplay")
     }
 
-    @JvmStatic external fun connect(port: Int, token: ByteArray, w: Int, h: Int, dpi: Int, hz: Int): Long
+    @JvmStatic external fun connect(host: String, port: Int, token: ByteArray, w: Int, h: Int, dpi: Int, hz: Int): Long
     @JvmStatic external fun next(handle: Long, meta: LongArray): Int
     @JvmStatic external fun takeBytes(handle: Long): ByteArray?
     @JvmStatic external fun readVideo(handle: Long, buffer: ByteBuffer, len: Int): Boolean

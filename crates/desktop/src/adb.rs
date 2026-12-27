@@ -37,10 +37,14 @@ pub enum Tablet {
 pub struct Adb {
     path: PathBuf,
     port: u16,
-    token: String,
+    token: Mutex<String>,
     auto: AtomicBool,
     ready: Mutex<Vec<String>>,
     notify: Box<dyn Fn(Tablet) + Send + Sync>,
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn find_adb() -> Option<PathBuf> {
@@ -75,7 +79,7 @@ impl Adb {
         let adb = Arc::new(Self {
             path: find_adb()?,
             port,
-            token: token.iter().map(|b| format!("{b:02x}")).collect(),
+            token: Mutex::new(hex(&token)),
             auto: AtomicBool::new(auto),
             ready: Mutex::default(),
             notify: Box::new(notify),
@@ -93,6 +97,11 @@ impl Adb {
             })
             .ok()?;
         Some(adb)
+    }
+
+    /// Uses a new pairing secret from the next connection on.
+    pub fn set_token(&self, token: [u8; TOKEN_LEN]) {
+        *self.token.lock().unwrap() = hex(&token);
     }
 
     pub fn set_auto(&self, on: bool) {
@@ -199,7 +208,7 @@ impl Adb {
         }
         let (there, here) = (format!("tcp:{DEFAULT_PORT}"), format!("tcp:{}", self.port));
         self.run(&["-s", serial, "reverse", &there, &here])?;
-        let start = format!("am start -n {PACKAGE}/.MainActivity --es token {}", self.token);
+        let start = format!("am start -n {PACKAGE}/.MainActivity --es token {}", self.token.lock().unwrap());
         self.run(&["-s", serial, "shell", &start])?;
         Ok(Some(Tablet::Ready))
     }

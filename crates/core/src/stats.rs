@@ -33,6 +33,8 @@ pub struct StatsWindow {
     pub bytes: u64,
     /// Capture to encoded, on the host.
     pub encode: Samples,
+    /// Encoded to received, plus the acknowledgement's way back.
+    pub network: Samples,
     /// Received to decoded, on the tablet.
     pub decode: Samples,
     /// Capture to shown on the tablet.
@@ -47,6 +49,7 @@ pub struct Report {
     pub rendered: u32,
     pub mbit: f32,
     pub encode_ms: (f32, f32),
+    pub network_ms: (f32, f32),
     pub decode_ms: (f32, f32),
     pub total_ms: (f32, f32),
 }
@@ -61,6 +64,7 @@ impl StatsWindow {
             rendered: rate(self.rendered),
             mbit: self.bytes as f32 * 8.0 / 1e6 / seconds,
             encode_ms: self.encode.take(),
+            network_ms: self.network.take(),
             decode_ms: self.decode.take(),
             total_ms: self.total.take(),
         };
@@ -77,7 +81,7 @@ impl std::fmt::Display for Report {
         write!(
             f,
             "{} fps shown · {} captured · {} skipped · {:.0} Mbit/s\n\
-             delay {:.1} ms (95%: {:.1}) · encode {:.1} ({:.1}) · decode {:.1} ({:.1})",
+             delay {:.1} ms (95%: {:.1}) · encode {:.1} ({:.1}) · network {:.1} ({:.1}) · decode {:.1} ({:.1})",
             self.rendered,
             self.captured,
             self.skipped,
@@ -86,6 +90,8 @@ impl std::fmt::Display for Report {
             self.total_ms.1,
             self.encode_ms.0,
             self.encode_ms.1,
+            self.network_ms.0,
+            self.network_ms.1,
             self.decode_ms.0,
             self.decode_ms.1,
         )

@@ -42,6 +42,7 @@ pub struct Settings {
     pub fps: u32,
     pub overlay: bool,
     pub auto_connect: bool,
+    pub wifi: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +55,7 @@ impl Default for Settings {
             fps: 120,
             overlay: false,
             auto_connect: true,
+            wifi: true,
         }
     }
 }
@@ -128,10 +130,15 @@ pub fn save(s: &Settings) -> io::Result<()> {
 /// The secret that proves a connection comes from a tablet this computer set
 /// up. Without it, any app on the tablet could watch the screen.
 pub fn token() -> io::Result<[u8; TOKEN_LEN]> {
-    let path = dir()?.join("token");
-    if let Some(t) = fs::read(&path).ok().and_then(|b| b.try_into().ok()) {
-        return Ok(t);
+    match fs::read(dir()?.join("token")).ok().and_then(|b| b.try_into().ok()) {
+        Some(t) => Ok(t),
+        None => new_token(),
     }
+}
+
+/// Replaces the secret, which unpairs every tablet.
+pub fn new_token() -> io::Result<[u8; TOKEN_LEN]> {
+    let path = dir()?.join("token");
     let mut t = [0u8; TOKEN_LEN];
     getrandom::fill(&mut t).map_err(|e| io::Error::other(e.to_string()))?;
     let _ = fs::remove_file(&path);

@@ -1,5 +1,6 @@
 // The C interface that the Rust desktop app calls. Every function here is
-// called from the controller thread, except `td_stream_slot_free`.
+// called from the controller thread, except `td_stream_slot_free` and
+// `td_stream_set_bitrate`, which only add work to the stream's own queue.
 import AppKit
 import CoreGraphics
 
@@ -72,6 +73,9 @@ func streamStart(
 
 @_cdecl("td_stream_slot_free")
 func streamSlotFree(_ p: UnsafeMutableRawPointer) { (object(p) as Stream).slotFree() }
+
+@_cdecl("td_stream_set_bitrate")
+func streamSetBitrate(_ p: UnsafeMutableRawPointer, bitrate: UInt32) { (object(p) as Stream).setBitrate(Int(bitrate)) }
 
 @_cdecl("td_stream_keyframe")
 func streamKeyframe(_ p: UnsafeMutableRawPointer) { (object(p) as Stream).keyframe() }

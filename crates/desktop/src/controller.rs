@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tabdisplay_core::host::{HostEvent, Session};
 use tabdisplay_core::protocol::DisplayInfo;
+use tabdisplay_core::Link;
 
 /// Keep the desktop this long after losing the tablet, so windows stay put
 /// when the cable is bumped.
@@ -32,7 +33,7 @@ pub enum Status {
     Waiting(Tablet),
     NeedsPermission,
     Starting,
-    Streaming { width: u32, height: u32, fps: u32 },
+    Streaming { link: Link, width: u32, height: u32, fps: u32 },
     Failed(String),
 }
 
@@ -62,11 +63,21 @@ pub struct Handle {
 impl Handle {
     pub fn send(&self, m: Msg) {
         // Freed slots skip the controller, so a busy one never adds delay.
-        if let Msg::Host(HostEvent::SlotFree(_)) = m {
-            if let Some(s) = self.active.lock().unwrap().as_ref() {
-                s.slot_free();
+        match m {
+            Msg::Host(HostEvent::SlotFree(_)) => {
+                if let Some(s) = self.active.lock().unwrap().as_ref() {
+                    s.slot_free();
+                }
+                return;
             }
-            return;
+            Msg::Host(HostEvent::Bitrate(_, bitrate)) => {
+                if let Some(s) = self.active.lock().unwrap().as_ref() {
+                    s.set_bitrate(bitrate);
+                }
+                log!("network: now {} Mbit/s", bitrate / 1_000_000);
+                return;
+            }
+            _ => {}
         }
         let _ = self.tx.send(m);
     }
@@ -140,7 +151,7 @@ impl Controller {
     fn handle(&mut self, m: Msg) {
         match m {
             Msg::Host(HostEvent::Connected(s, d)) => {
-                log!("tablet connected: {}x{} at {} Hz", d.width, d.height, d.refresh_hz);
+                log!("tablet connected over {}: {}x{} at {} Hz", s.link, d.width, d.height, d.refresh_hz);
                 self.stop_stream();
                 s.send_settings(self.settings.client());
                 self.session = Some((s, d));
@@ -167,7 +178,7 @@ impl Controller {
                 }
                 if self.settings.overlay {
                     if let Some((s, _)) = &self.session {
-                        s.send_stats(&r.to_string());
+                        s.send_stats(&format!("{} · {r}", s.link));
                     }
                 }
             }
@@ -268,13 +279,13 @@ impl Controller {
         session.reset_flow();
         self.generation += 1;
         let (generation, tx) = (self.generation, self.tx.clone());
-        let params = StreamParams { display, width, height, fps, bitrate: self.settings.bitrate() };
+        let params = StreamParams { display, width, height, fps, bitrate: session.choose_bitrate(self.settings.bitrate()) };
         let stream = Stream::start(&params, session.clone(), move |code| {
             let _ = tx.send(Msg::StreamFailed(generation, code));
         })
         .map_err(|code| format!("screen capture error {code}"))?;
         *self.active.lock().unwrap() = Some(stream);
-        self.set_status(Status::Streaming { width, height, fps });
+        self.set_status(Status::Streaming { link: session.link, width, height, fps });
         Ok(())
     }
 }

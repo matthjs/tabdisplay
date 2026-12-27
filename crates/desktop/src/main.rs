@@ -13,8 +13,9 @@ use config::{Mode, Quality, Rotation, Scale, Settings};
 use controller::{Msg, Status};
 use std::error::Error;
 use std::sync::Arc;
-use tabdisplay_core::host::{listen, HostConfig};
-use tabdisplay_core::DEFAULT_PORT;
+use tabdisplay_core::host::{Host, HostConfig, Listener};
+use tabdisplay_core::secure::{public_id, Token};
+use tabdisplay_core::{Link, DEFAULT_PORT, WIFI_PORT};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
@@ -23,6 +24,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 /// Frames allowed between capture and decode. Fewer lowers the worst delay;
 /// too few leaves the encoder and decoder waiting for each other.
 const MAX_IN_FLIGHT: usize = 4;
+/// Wi-Fi has small hiccups that would otherwise cause skipped frames.
+const MAX_IN_FLIGHT_WIFI: usize = 5;
 const MAX_ENCODING: usize = 2;
 
 /// Lets the limits be compared without rebuilding.
@@ -33,6 +36,28 @@ fn limit(name: &str, default: usize) -> usize {
 enum AppEvent {
     Menu(MenuId),
     Status(Status),
+}
+
+/// Everything that makes this computer reachable over Wi-Fi.
+struct Wifi {
+    listener: Listener,
+    advert: Option<platform::Advert>,
+}
+
+impl Wifi {
+    fn start(host: &Host, token: &Token) -> Option<Self> {
+        let listener = host.listen(Link::Wifi, WIFI_PORT).inspect_err(|e| log!("Wi-Fi is unavailable: {e}")).ok()?;
+        let mut w = Self { listener, advert: None };
+        w.announce(token);
+        Some(w)
+    }
+
+    fn announce(&mut self, token: &Token) {
+        self.advert = platform::Advert::new(self.listener.port(), &public_id(token));
+        if self.advert.is_none() {
+            log!("couldn't announce this computer on the network");
+        }
+    }
 }
 
 /// A group of menu items of which exactly one is ticked.
@@ -74,6 +99,8 @@ struct Ui {
     rotation: Choice<Rotation>,
     overlay: CheckMenuItem,
     auto: CheckMenuItem,
+    wifi: CheckMenuItem,
+    forget: MenuItem,
     connect: MenuItem,
     quit: MenuItem,
     tray: Option<TrayIcon>,
@@ -107,7 +134,9 @@ impl Ui {
             )?,
             overlay: CheckMenuItem::new("Show performance on tablet", true, s.overlay, None),
             auto: CheckMenuItem::new("Connect when plugged in", true, s.auto_connect, None),
-            connect: MenuItem::new("Connect now", true, None),
+            wifi: CheckMenuItem::new("Allow Wi-Fi", true, s.wifi, None),
+            forget: MenuItem::new("Forget paired tablets", true, None),
+            connect: MenuItem::new("Connect USB tablet now", true, None),
             quit: MenuItem::new("Quit TabDisplay", true, None),
             tray: None,
         })
@@ -116,9 +145,9 @@ impl Ui {
     fn show(&mut self) -> Result<(), Box<dyn Error>> {
         let sep = PredefinedMenuItem::separator;
         let (a, b, c) = (sep(), sep(), sep());
-        let items: [&dyn IsMenuItem; 14] = [
+        let items: [&dyn IsMenuItem; 16] = [
             &self.status, &self.permission, &a, &self.mode.menu, &self.scale.menu, &self.rotation.menu, &self.fps.menu,
-            &self.quality.menu, &b, &self.overlay, &self.auto, &self.connect, &c, &self.quit,
+            &self.quality.menu, &b, &self.overlay, &self.wifi, &self.auto, &self.connect, &self.forget, &c, &self.quit,
         ];
         let menu = Menu::with_items(&items)?;
         self.tray = Some(
@@ -134,14 +163,14 @@ impl Ui {
     fn set_status(&self, s: &Status) {
         self.permission.set_enabled(*s == Status::NeedsPermission);
         self.status.set_text(match s {
-            Status::Waiting(Tablet::None) => "Plug in your tablet".to_string(),
+            Status::Waiting(Tablet::None) => "Open TabDisplay on your tablet, or plug it in".to_string(),
             Status::Waiting(Tablet::Unauthorized) => "Tap Allow on your tablet".to_string(),
             Status::Waiting(Tablet::Preparing) => "Setting up your tablet…".to_string(),
             Status::Waiting(Tablet::Ready) => "Tablet ready".to_string(),
             Status::Waiting(Tablet::Problem(p)) => format!("Tablet problem: {p}"),
             Status::NeedsPermission => "Allow Screen Recording to start".to_string(),
             Status::Starting => "Starting…".to_string(),
-            Status::Streaming { width, height, fps } => format!("Connected · {width} × {height} · {fps} Hz"),
+            Status::Streaming { link, width, height, fps } => format!("{link} · {width} × {height} · {fps} Hz"),
             Status::Failed(e) => format!("Retrying: {e}"),
         });
     }
@@ -173,7 +202,7 @@ fn icon() -> Result<Icon, Box<dyn Error>> {
 fn main() -> Result<(), Box<dyn Error>> {
     log!("TabDisplay {}", option_env!("TABDISPLAY_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")));
     let mut settings = config::load();
-    let token = config::token()?;
+    let mut token = config::token()?;
 
     let mut event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
@@ -191,17 +220,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         let _ = proxy.send_event(AppEvent::Status(s));
     });
     let c = control.clone();
-    let host = HostConfig {
-        port: DEFAULT_PORT,
+    let limits = HostConfig {
         token,
         max_in_flight: limit("TABDISPLAY_IN_FLIGHT", MAX_IN_FLIGHT),
+        max_in_flight_wifi: limit("TABDISPLAY_IN_FLIGHT", MAX_IN_FLIGHT_WIFI),
         max_encoding: limit("TABDISPLAY_ENCODING", MAX_ENCODING),
     };
-    let port = listen(host, move |e| c.send(Msg::Host(e)))
+    let host = Host::new(limits, move |e| c.send(Msg::Host(e)));
+    let usb = host
+        .listen(Link::Usb, DEFAULT_PORT)
         .map_err(|e| format!("port {DEFAULT_PORT} is unavailable; is TabDisplay already running? ({e})"))
         .inspect_err(|e| log!("{e}"))?;
+    let mut wifi = settings.wifi.then(|| Wifi::start(&host, &token)).flatten();
     let c = control.clone();
-    let adb = Adb::start(port, token, settings.auto_connect, move |t| c.send(Msg::Tablet(t)));
+    let adb = Adb::start(usb.port(), token, settings.auto_connect, move |t| c.send(Msg::Tablet(t)));
     if adb.is_none() {
         control.send(Msg::Tablet(Tablet::Problem("Android platform-tools (adb) not found".into())));
     }
@@ -235,6 +267,23 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                     return;
                 }
+                if id == *ui.forget.id() {
+                    match config::new_token() {
+                        Ok(t) => {
+                            token = t;
+                            host.set_token(token);
+                            if let Some(a) = &adb {
+                                a.set_token(token);
+                            }
+                            if let Some(w) = &mut wifi {
+                                w.announce(&token);
+                            }
+                            log!("forgot all paired tablets");
+                        }
+                        Err(e) => log!("couldn't replace the pairing secret: {e}"),
+                    }
+                    return;
+                }
                 let old = settings.clone();
                 let _ = ui.mode.clicked(&id, &mut settings.mode)
                     || ui.scale.clicked(&id, &mut settings.scale)
@@ -243,6 +292,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                     || ui.rotation.clicked(&id, &mut settings.rotation);
                 settings.overlay = ui.overlay.is_checked();
                 settings.auto_connect = ui.auto.is_checked();
+                settings.wifi = ui.wifi.is_checked();
+                if settings.wifi != old.wifi {
+                    wifi = settings.wifi.then(|| Wifi::start(&host, &token)).flatten();
+                    if wifi.is_none() {
+                        host.disconnect(Some(Link::Wifi));
+                    }
+                }
                 if settings != old {
                     if let Some(a) = &adb {
                         a.set_auto(settings.auto_connect);

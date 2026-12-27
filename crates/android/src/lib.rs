@@ -1,14 +1,15 @@
 //! JNI bindings for `Native.kt`. Handles are keys into a table rather than
 //! pointers, so a stale handle is an error instead of a crash.
 
-use jni::objects::{JByteArray, JByteBuffer, JClass, JLongArray};
+use jni::objects::{JByteArray, JByteBuffer, JClass, JLongArray, JString};
 use jni::sys::{jbyteArray, jint, jlong};
 use jni::JNIEnv;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tabdisplay_core::client::{Client, ConnectError, Incoming};
-use tabdisplay_core::protocol::{DisplayInfo, Kind, TOKEN_LEN};
+use tabdisplay_core::protocol::{DisplayInfo, Kind};
+use tabdisplay_core::secure::Token;
 
 struct Entry {
     client: Arc<Client>,
@@ -33,13 +34,15 @@ fn info(w: jint, h: jint, dpi: jint, hz: jint) -> DisplayInfo {
 /// for a rejection.
 #[no_mangle]
 pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_connect(
-    env: JNIEnv, _: JClass, port: jint, token: JByteArray, w: jint, h: jint, dpi: jint, hz: jint,
+    mut env: JNIEnv, _: JClass, host: JString, port: jint, token: JByteArray, w: jint, h: jint, dpi: jint, hz: jint,
 ) -> jlong {
     static NEXT: AtomicI64 = AtomicI64::new(1);
-    let Some(token) = env.convert_byte_array(&token).ok().and_then(|t| <[u8; TOKEN_LEN]>::try_from(t).ok()) else {
+    let Some(token) = env.convert_byte_array(&token).ok().and_then(|t| Token::try_from(t).ok()) else {
         return 0;
     };
-    match Client::connect(port as u16, token, info(w, h, dpi, hz)) {
+    let host = env.get_string(&host).map(String::from).unwrap_or_default();
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else { return 0 };
+    match Client::connect((ip, port as u16).into(), &token, info(w, h, dpi, hz)) {
         Ok(client) => {
             let handle = NEXT.fetch_add(1, Ordering::Relaxed);
             table().lock().unwrap().insert(handle, Arc::new(Entry { client, bytes: Mutex::default() }));
