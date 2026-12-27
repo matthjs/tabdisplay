@@ -179,10 +179,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val w = synchronized(lock) { worker } ?: return false
         val c = w.connection
         if (c <= 0 || !w.wantsTouch || veil.visibility == View.VISIBLE) return false
+        w.awake?.used()
+        val pen = e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER && e.actionMasked != MotionEvent.ACTION_HOVER_EXIT
+        // First, so a slow connection can't hold it up.
+        if (pen) w.pointer?.pen((e.x - video.left) / video.width, (e.y - video.top) / video.height, e.eventTime)
         touch.send(c, e)
-        if (e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER && e.actionMasked != MotionEvent.ACTION_HOVER_EXIT) {
-            w.pointer?.pen((e.x - video.left) / video.width, (e.y - video.top) / video.height, e.eventTime)
-        }
         return true
     }
 
@@ -248,6 +249,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         @Volatile private var onWifi = false
         private var decoder: Decoder? = null
         @Volatile var pointer: Pointer? = null
+            private set
+        @Volatile var awake: Awake? = null
             private set
         private lateinit var thread: Thread
 
@@ -334,6 +337,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 decoder = null
                 pointer?.release()
                 pointer = null
+                awake?.release()
+                awake = null
                 Native.close(c)
                 ui {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -347,9 +352,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
         private fun receive(c: Long) {
             val meta = LongArray(4)
-            if (Pointer.isSupported) pointer = Pointer(c, video)
+            if (Pointer.isSupported) {
+                pointer = Pointer(c, video)
+                awake = Awake(video)
+            }
             while (running) {
-                when (Native.next(c, meta)) {
+                val kind = Native.next(c, meta)
+                if (kind != Native.STATS) awake?.used()
+                when (kind) {
                     Native.VIDEO -> {
                         val len = meta[1].toInt()
                         val ok = decoder?.receive(meta[0], len) ?: Native.skipVideo(c, len)
