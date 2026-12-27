@@ -180,6 +180,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val c = w.connection
         if (c <= 0 || !w.wantsTouch || veil.visibility == View.VISIBLE) return false
         touch.send(c, e)
+        if (e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER && e.actionMasked != MotionEvent.ACTION_HOVER_EXIT) {
+            w.pointer?.pen((e.x - video.left) / video.width, (e.y - video.top) / video.height, e.eventTime)
+        }
         return true
     }
 
@@ -244,6 +247,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             private set
         @Volatile private var onWifi = false
         private var decoder: Decoder? = null
+        @Volatile var pointer: Pointer? = null
+            private set
         private lateinit var thread: Thread
 
         fun start() {
@@ -292,12 +297,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             val s = size
             if (s.w == 0) return
             finder.start(key)
-            var c = Native.connect("127.0.0.1", USB_PORT, key, s.w, s.h, dpi(), maxRefreshRate())
+            var c = Native.connect("127.0.0.1", USB_PORT, key, s.w, s.h, dpi(), maxRefreshRate(), Pointer.isSupported)
             onWifi = c == 0L
             if (onWifi) {
                 val a = finder.address
                 val ip = a?.address?.hostAddress
-                if (ip != null) c = Native.connect(ip, a.port, key, s.w, s.h, dpi(), maxRefreshRate())
+                if (ip != null) c = Native.connect(ip, a.port, key, s.w, s.h, dpi(), maxRefreshRate(), Pointer.isSupported)
             }
             if (c <= 0) {
                 val text = when (c) {
@@ -327,6 +332,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (wifiLock.isHeld) wifiLock.release()
                 decoder?.release()
                 decoder = null
+                pointer?.release()
+                pointer = null
                 Native.close(c)
                 ui {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -339,7 +346,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
 
         private fun receive(c: Long) {
-            val meta = LongArray(3)
+            val meta = LongArray(4)
+            if (Pointer.isSupported) pointer = Pointer(c, video)
             while (running) {
                 when (Native.next(c, meta)) {
                     Native.VIDEO -> {
@@ -347,6 +355,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         val ok = decoder?.receive(meta[0], len) ?: Native.skipVideo(c, len)
                         if (!ok) return
                     }
+                    Native.POINTER -> pointer?.move(meta[0].toInt(), meta[1] / 1e6f, meta[2] / 1e6f, meta[3])
+                    Native.POINTER_IMAGE -> pointer?.image(
+                        meta[0].toInt(), meta[1].toInt(), meta[2].toInt(), meta[3].toInt(), Native.takeBytes(c) ?: return,
+                    )
                     Native.CONFIG -> {
                         val stream = Size(meta[0].toInt(), meta[1].toInt())
                         val fps = meta[2].toInt()

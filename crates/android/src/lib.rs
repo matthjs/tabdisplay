@@ -2,7 +2,7 @@
 //! pointers, so a stale handle is an error instead of a crash.
 
 use jni::objects::{JByteArray, JByteBuffer, JClass, JLongArray, JString};
-use jni::sys::{jbyteArray, jint, jlong};
+use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use jni::JNIEnv;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -35,6 +35,7 @@ fn info(w: jint, h: jint, dpi: jint, hz: jint) -> DisplayInfo {
 #[no_mangle]
 pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_connect(
     mut env: JNIEnv, _: JClass, host: JString, port: jint, token: JByteArray, w: jint, h: jint, dpi: jint, hz: jint,
+    draws_pointer: jboolean,
 ) -> jlong {
     static NEXT: AtomicI64 = AtomicI64::new(1);
     let Some(token) = env.convert_byte_array(&token).ok().and_then(|t| Token::try_from(t).ok()) else {
@@ -42,7 +43,7 @@ pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_connect(
     };
     let host = env.get_string(&host).map(String::from).unwrap_or_default();
     let Ok(ip) = host.parse::<std::net::IpAddr>() else { return 0 };
-    match Client::connect((ip, port as u16).into(), &token, info(w, h, dpi, hz)) {
+    match Client::connect((ip, port as u16).into(), &token, info(w, h, dpi, hz), draws_pointer != 0) {
         Ok(client) => {
             let handle = NEXT.fetch_add(1, Ordering::Relaxed);
             table().lock().unwrap().insert(handle, Arc::new(Entry { client, bytes: Mutex::default() }));
@@ -55,19 +56,27 @@ pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_connect(
 
 /// Waits for the next message and returns its kind, or -1 once the connection
 /// is over. `meta` receives: video → sequence, length; config → width, height,
-/// frame rate; settings → overlay, orientation, touch.
+/// frame rate; settings → overlay, orientation, touch; pointer → state, x and y
+/// in millionths, timestamp; pointer image → width, height, hot spot.
 #[no_mangle]
 pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_next(
     env: JNIEnv, _: JClass, handle: jlong, meta: JLongArray,
 ) -> jint {
     let Some(e) = entry(handle) else { return -1 };
     let (kind, m, bytes) = match e.client.next() {
-        Ok(Incoming::Video(h)) => (Kind::Video, [h.seq as i64, h.len as i64, 0], None),
+        Ok(Incoming::Video(h)) => (Kind::Video, [h.seq as i64, h.len as i64, 0, 0], None),
         Ok(Incoming::Config(c)) => {
-            (Kind::Config, [c.width as i64, c.height as i64, c.fps as i64], Some(c.parameter_sets))
+            (Kind::Config, [c.width as i64, c.height as i64, c.fps as i64, 0], Some(c.parameter_sets))
         }
-        Ok(Incoming::Settings(s)) => (Kind::Settings, [s.overlay as i64, s.orientation as i64, s.touch as i64], None),
-        Ok(Incoming::Stats(s)) => (Kind::Stats, [0; 3], Some(s.into_bytes())),
+        Ok(Incoming::Settings(s)) => (Kind::Settings, [s.overlay as i64, s.orientation as i64, s.touch as i64, 0], None),
+        Ok(Incoming::Stats(s)) => (Kind::Stats, [0; 4], Some(s.into_bytes())),
+        Ok(Incoming::Pointer(p)) => {
+            let place = |v: f32| (v * 1e6) as i64;
+            (Kind::Pointer, [p.state as i64, place(p.x), place(p.y), p.time_us as i64], None)
+        }
+        Ok(Incoming::PointerImage(i)) => {
+            (Kind::PointerImage, [i.width as i64, i.height as i64, i.hot_x as i64, i.hot_y as i64], Some(i.rgba))
+        }
         Err(_) => return -1,
     };
     if let Some(b) = bytes {
@@ -135,6 +144,13 @@ pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_rendered(_: JNIE
 pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_requestKeyframe(_: JNIEnv, _: JClass, handle: jlong) {
     if let Some(e) = entry(handle) {
         let _ = e.client.request_keyframe();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_pointerShown(_: JNIEnv, _: JClass, handle: jlong, sent: jlong, us: jlong) {
+    if let Some(e) = entry(handle) {
+        let _ = e.client.pointer_shown(sent as u64, us.max(0) as u64);
     }
 }
 

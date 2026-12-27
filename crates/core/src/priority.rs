@@ -1,6 +1,7 @@
 //! Scheduling hints for threads and sockets that carry live video. All of them
 //! are best effort: everything still works if the system refuses.
 
+use std::io::{self, Read};
 use std::net::TcpStream;
 
 /// Runs the calling thread ahead of ordinary work, on a fast core.
@@ -29,5 +30,30 @@ pub fn raise_socket(s: &TcpStream) {
             fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
         }
         unsafe { setsockopt(s.as_raw_fd(), SOL_SOCKET, SO_NET_SERVICE_TYPE, &NET_SERVICE_TYPE_VI, 4) };
+    }
+}
+
+/// Confirms everything it receives at once.
+///
+/// adb holds a small message back until the previous one is confirmed, and
+/// Linux delays confirmations by up to 40 ms in case it can combine them.
+/// Together they make a moving pointer stutter whenever no video is flowing.
+pub struct Prompt(pub TcpStream);
+
+impl Read for Prompt {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::fd::AsRawFd;
+            const IPPROTO_TCP: i32 = 6;
+            const TCP_QUICKACK: i32 = 12;
+            unsafe extern "C" {
+                fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+            }
+            // Linux forgets this setting again, so it needs repeating.
+            unsafe { setsockopt(self.0.as_raw_fd(), IPPROTO_TCP, TCP_QUICKACK, &1, 4) };
+        }
+        Ok(n)
     }
 }

@@ -11,6 +11,11 @@ struct StreamCallbacks {
     let packet: @convention(c) (
         UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int, Bool, UInt64, UnsafePointer<UInt8>?, Int) -> Void
     let failed: @convention(c) (UnsafeMutableRawPointer?, Int32) -> Void
+    /// x and y from 0 to 1, `PointerTracker.State`
+    let pointer: @convention(c) (UnsafeMutableRawPointer?, Float, Float, Int32) -> Void
+    /// width, height, hot spot, premultiplied RGBA, length
+    let pointerImage: @convention(c) (
+        UnsafeMutableRawPointer?, UInt32, UInt32, UInt32, UInt32, UnsafePointer<UInt8>?, Int) -> Void
 }
 
 /// Captures one display and encodes it. All state lives on `queue`.
@@ -24,6 +29,9 @@ final class Stream: NSObject, SCStreamOutput, SCStreamDelegate {
     private let callbacks: StreamCallbacks
     private let encoder: Encoder
     private var capture: SCStream?
+    /// Only if the tablet draws the pointer; otherwise it is in the video.
+    private var pointer: PointerTracker?
+    private let separatePointer: Bool
     private var stopped = false
     private var wantsKeyframe = true
     /// Newest frame that had to wait for a free slot.
@@ -39,9 +47,10 @@ final class Stream: NSObject, SCStreamOutput, SCStreamDelegate {
     private static let refineAfter = DispatchTimeInterval.milliseconds(100)
     private static let maxRefinements = 3
 
-    init?(width: Int, height: Int, fps: Int, bitrate: Int, callbacks: StreamCallbacks) {
+    init?(width: Int, height: Int, fps: Int, bitrate: Int, separatePointer: Bool, callbacks: StreamCallbacks) {
         guard let e = Encoder(width: Int32(width), height: Int32(height), fps: fps, bitrate: bitrate) else { return nil }
         encoder = e
+        self.separatePointer = separatePointer
         self.callbacks = callbacks
         super.init()
     }
@@ -84,7 +93,7 @@ final class Stream: NSObject, SCStreamOutput, SCStreamDelegate {
         c.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         c.colorSpaceName = CGColorSpace.sRGB
         c.queueDepth = 8
-        c.showsCursor = true
+        c.showsCursor = !separatePointer
         c.scalesToFit = true
         c.capturesAudio = false
         let s = SCStream(filter: SCContentFilter(display: target, excludingWindows: []), configuration: c, delegate: self)
@@ -93,6 +102,7 @@ final class Stream: NSObject, SCStreamOutput, SCStreamDelegate {
         let abandoned = queue.sync { () -> Bool in
             if !stopped {
                 capture = s
+                if separatePointer { pointer = PointerTracker(display: id, streamWidth: width, callbacks: callbacks) }
                 activity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Streaming to tablet")
             }
@@ -111,6 +121,8 @@ final class Stream: NSObject, SCStreamOutput, SCStreamDelegate {
             defer { capture = nil }
             return capture
         }
+        pointer?.stop()
+        pointer = nil
         if let s {
             let done = DispatchSemaphore(value: 0)
             s.stopCapture { _ in done.signal() }

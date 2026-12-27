@@ -26,7 +26,7 @@ impl Rig {
     }
 
     fn connect(&self, token: Token) -> Result<Arc<Client>, ConnectError> {
-        Client::connect(self.addr(), &token, DISPLAY)
+        Client::connect(self.addr(), &token, DISPLAY, true)
     }
 }
 
@@ -218,4 +218,45 @@ fn input_reaches_the_host_in_order() {
     c.input(&bytes).unwrap();
     let got = wait(&rig.rx, |e| if let HostEvent::Input(_, s) = e { Some(s) } else { None });
     assert_eq!(got, sent);
+}
+
+#[test]
+fn pointer_overtakes_video_and_reports_its_delay() {
+    let rig = rig(Link::Usb, 100);
+    let c = rig.connect(TOKEN).unwrap();
+    let s = connected(&rig.rx);
+    assert!(s.draws_pointer);
+    let image = PointerImage { width: 2, height: 2, hot_x: 1, hot_y: 1, rgba: vec![7; 16] };
+    s.send_pointer_image(&image);
+    assert_eq!(c.next().unwrap(), Incoming::PointerImage(image));
+    // Fill the connection until the sender blocks, then move.
+    for _ in 0..20 {
+        assert!(s.begin_frame(false));
+        s.send_video(vec![1; 2_000_000], false, 0);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    for i in 0..=10 {
+        s.send_pointer(PointerState::Visible, i as f32 / 10.0, 0.5);
+    }
+    let (mut frames, mut moves) = (0, Vec::new());
+    while frames < 20 {
+        match c.next().unwrap() {
+            Incoming::Video(h) => {
+                c.skip_video(h.len as usize).unwrap();
+                frames += 1;
+            }
+            Incoming::Pointer(p) => moves.push((frames, p)),
+            _ => {}
+        }
+    }
+    let [(after, p)] = moves[..] else { panic!("only the newest position should arrive: {moves:?}") };
+    assert!(after < 19, "sent after {after} frames");
+    assert_eq!((p.x, p.state), (1.0, PointerState::Visible));
+    assert_ne!(p.time_us, 0);
+    c.pointer_shown(p.time_us, 0).unwrap();
+    let r = wait(&rig.rx, |e| match e {
+        HostEvent::Report(_, r) if r.pointer_ms.0 > 0.0 => Some(r),
+        _ => None,
+    });
+    assert!(r.pointer_ms.0 >= 1.0, "{r:?}");
 }

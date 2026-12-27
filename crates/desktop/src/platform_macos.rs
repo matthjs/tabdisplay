@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tabdisplay_core::host::Session;
 use tabdisplay_core::input::Action;
-use tabdisplay_core::protocol::{length_prefixed_to_annex_b, StreamConfig};
+use tabdisplay_core::protocol::{length_prefixed_to_annex_b, PointerImage, PointerState, StreamConfig};
 
 type Ptr = *mut c_void;
 
@@ -43,11 +43,14 @@ unsafe extern "C" {
         height: u32,
         fps: u32,
         bitrate: u32,
+        separate_pointer: bool,
         context: Ptr,
         begin: extern "C" fn(Ptr, bool) -> bool,
         skipped: extern "C" fn(Ptr),
         packet: extern "C" fn(Ptr, *const u8, isize, bool, u64, *const u8, isize),
         failed: extern "C" fn(Ptr, i32),
+        pointer: extern "C" fn(Ptr, f32, f32, i32),
+        pointer_image: extern "C" fn(Ptr, u32, u32, u32, u32, *const u8, isize),
         error: *mut i32,
     ) -> Ptr;
     fn td_stream_slot_free(s: Ptr);
@@ -208,8 +211,8 @@ impl Stream {
         let mut error = 0;
         let raw = unsafe {
             td_stream_start(
-                p.display, p.width, p.height, p.fps, p.bitrate, context.cast(),
-                on_begin, on_skipped, on_packet, on_failed, &mut error,
+                p.display, p.width, p.height, p.fps, p.bitrate, p.separate_pointer, context.cast(),
+                on_begin, on_skipped, on_packet, on_failed, on_pointer, on_pointer_image, &mut error,
             )
         };
         if raw.is_null() {
@@ -259,6 +262,19 @@ extern "C" fn on_skipped(p: Ptr) {
 
 extern "C" fn on_failed(p: Ptr, code: i32) {
     with(p, (), |c| (c.failed)(code))
+}
+
+extern "C" fn on_pointer(p: Ptr, x: f32, y: f32, state: i32) {
+    with(p, (), |c| c.session.send_pointer(PointerState::from_u8(state as u8), x, y))
+}
+
+extern "C" fn on_pointer_image(p: Ptr, width: u32, height: u32, hot_x: u32, hot_y: u32, rgba: *const u8, len: isize) {
+    with(p, (), |c| {
+        if !rgba.is_null() && len > 0 {
+            let rgba = unsafe { std::slice::from_raw_parts(rgba, len as usize) }.to_vec();
+            c.session.send_pointer_image(&PointerImage { width, height, hot_x, hot_y, rgba });
+        }
+    })
 }
 
 extern "C" fn on_packet(p: Ptr, data: *const u8, len: isize, key: bool, age_us: u64, sets: *const u8, sets_len: isize) {

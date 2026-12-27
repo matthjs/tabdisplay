@@ -48,17 +48,22 @@ func openScreenSettings() {
 
 @_cdecl("td_stream_start")
 func streamStart(
-    display: UInt32, width: UInt32, height: UInt32, fps: UInt32, bitrate: UInt32,
+    display: UInt32, width: UInt32, height: UInt32, fps: UInt32, bitrate: UInt32, separatePointer: Bool,
     context: UnsafeMutableRawPointer?,
     begin: @escaping @convention(c) (UnsafeMutableRawPointer?, Bool) -> Bool,
     skipped: @escaping @convention(c) (UnsafeMutableRawPointer?) -> Void,
     packet: @escaping @convention(c) (
         UnsafeMutableRawPointer?, UnsafePointer<UInt8>?, Int, Bool, UInt64, UnsafePointer<UInt8>?, Int) -> Void,
     failed: @escaping @convention(c) (UnsafeMutableRawPointer?, Int32) -> Void,
+    pointer: @escaping @convention(c) (UnsafeMutableRawPointer?, Float, Float, Int32) -> Void,
+    pointerImage: @escaping @convention(c) (
+        UnsafeMutableRawPointer?, UInt32, UInt32, UInt32, UInt32, UnsafePointer<UInt8>?, Int) -> Void,
     error: UnsafeMutablePointer<Int32>
 ) -> UnsafeMutableRawPointer? {
-    let cb = StreamCallbacks(context: context, begin: begin, skipped: skipped, packet: packet, failed: failed)
-    guard let s = Stream(width: Int(width), height: Int(height), fps: Int(fps), bitrate: Int(bitrate), callbacks: cb)
+    let cb = StreamCallbacks(context: context, begin: begin, skipped: skipped, packet: packet, failed: failed,
+                             pointer: pointer, pointerImage: pointerImage)
+    guard let s = Stream(width: Int(width), height: Int(height), fps: Int(fps), bitrate: Int(bitrate),
+                         separatePointer: separatePointer, callbacks: cb)
     else {
         error.pointee = -4
         return nil

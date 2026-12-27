@@ -181,7 +181,7 @@ impl Controller {
                 }
             }
             Msg::Host(HostEvent::Report(id, r)) if self.is_current(id) => {
-                if r.captured > 0 || r.sent > 0 {
+                if r.captured > 0 || r.sent > 0 || r.pointer_ms.0 > 0.0 {
                     log!("{}", r.to_string().replace('\n', " · "));
                 }
                 if self.settings.overlay {
@@ -291,7 +291,15 @@ impl Controller {
         session.reset_flow();
         self.generation += 1;
         let (generation, tx) = (self.generation, self.tx.clone());
-        let params = StreamParams { display, width, height, fps, bitrate: session.choose_bitrate(self.settings.bitrate()) };
+        let params = StreamParams {
+            display,
+            width,
+            height,
+            fps,
+            bitrate: session.choose_bitrate(self.settings.bitrate()),
+            // The override is for comparing the two.
+            separate_pointer: session.draws_pointer && std::env::var("TABDISPLAY_POINTER").as_deref() != Ok("video"),
+        };
         let stream = Stream::start(&params, session.clone(), move |code| {
             let _ = tx.send(Msg::StreamFailed(generation, code));
         })

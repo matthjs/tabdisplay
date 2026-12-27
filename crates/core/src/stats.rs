@@ -39,6 +39,8 @@ pub struct StatsWindow {
     pub decode: Samples,
     /// Capture to shown on the tablet.
     pub total: Samples,
+    /// Mouse or pen movement to the pointer moving on the tablet.
+    pub pointer: Samples,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -52,6 +54,7 @@ pub struct Report {
     pub network_ms: (f32, f32),
     pub decode_ms: (f32, f32),
     pub total_ms: (f32, f32),
+    pub pointer_ms: (f32, f32),
 }
 
 impl StatsWindow {
@@ -67,6 +70,7 @@ impl StatsWindow {
             network_ms: self.network.take(),
             decode_ms: self.decode.take(),
             total_ms: self.total.take(),
+            pointer_ms: self.pointer.take(),
         };
         *self = Self::default();
         r
@@ -76,7 +80,8 @@ impl StatsWindow {
 impl std::fmt::Display for Report {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         if self.captured == 0 && self.sent == 0 && self.rendered == 0 {
-            return write!(f, "idle · nothing is changing on screen");
+            write!(f, "idle · nothing is changing on screen")?;
+            return self.pointer(f);
         }
         write!(
             f,
@@ -94,7 +99,17 @@ impl std::fmt::Display for Report {
             self.network_ms.1,
             self.decode_ms.0,
             self.decode_ms.1,
-        )
+        )?;
+        self.pointer(f)
+    }
+}
+
+impl Report {
+    fn pointer(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self.pointer_ms {
+            (0.0, _) => Ok(()),
+            (typical, most) => write!(f, "\npointer {typical:.1} ms (95%: {most:.1})"),
+        }
     }
 }
 

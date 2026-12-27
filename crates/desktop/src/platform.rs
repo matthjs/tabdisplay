@@ -16,4 +16,6 @@ pub struct StreamParams {
     pub height: u32,
     pub fps: u32,
     pub bitrate: u32,
+    /// Report the mouse pointer separately and leave it out of the video.
+    pub separate_pointer: bool,
 }

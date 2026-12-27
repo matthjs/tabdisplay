@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The tablet pings every second, so silence this long means it is gone.
 const PEER_TIMEOUT: Duration = Duration::from_secs(4);
+/// How often a pointer movement is timed.
+const POINTER_TIMED_EVERY: Duration = Duration::from_millis(50);
 const TICK: Duration = Duration::from_secs(1);
 /// Unauthenticated connections allowed at once, so strangers on the network
 /// can't use up threads.
@@ -45,6 +47,8 @@ type EventSink = Arc<dyn Fn(HostEvent) + Send + Sync>;
 
 enum Out {
     Message(Header, Vec<u8>),
+    /// The pointer moved; its position is in `Session::pointer`.
+    Pointer,
     Close,
 }
 
@@ -67,6 +71,11 @@ struct Pending {
 pub struct Session {
     pub id: u64,
     pub link: Link,
+    /// The tablet draws the mouse pointer, so it needn't be in the video.
+    pub draws_pointer: bool,
+    /// Newest position not sent yet. Only the latest one matters.
+    pointer: Mutex<Option<PointerMove>>,
+    pointer_timed: Mutex<Option<Instant>>,
     socket: TcpStream,
     out: Sender<Out>,
     seq: AtomicU64,
@@ -157,6 +166,29 @@ impl Session {
         self.send(Kind::Config, config.encode());
     }
 
+    pub fn send_pointer(&self, state: PointerState, x: f32, y: f32) {
+        let mut time_us = 0;
+        if state == PointerState::Visible {
+            let mut t = self.pointer_timed.lock().unwrap();
+            if t.is_none_or(|t| t.elapsed() >= POINTER_TIMED_EVERY) {
+                *t = Some(Instant::now());
+                time_us = self.now_us();
+            }
+        }
+        let mut slot = self.pointer.lock().unwrap();
+        // Keep a timestamp that is still waiting, or its delay goes unnoticed.
+        if let Some(old) = slot.as_ref().filter(|o| o.time_us != 0) {
+            time_us = old.time_us;
+        }
+        if slot.replace(PointerMove { state, x, y, time_us }).is_none() {
+            let _ = self.out.send(Out::Pointer);
+        }
+    }
+
+    pub fn send_pointer_image(&self, image: &PointerImage) {
+        self.send(Kind::PointerImage, image.encode());
+    }
+
     pub fn send_settings(&self, settings: ClientSettings) {
         self.send(Kind::Settings, settings.encode().to_vec());
     }
@@ -212,6 +244,10 @@ impl Session {
                         s.stats.total.push_us(shown.saturating_sub(p.captured));
                     }
                 }
+            }
+            Kind::PointerShown => {
+                let us = if h.seq == 0 { h.time_us } else { self.now_us().saturating_sub(h.seq).saturating_sub(h.time_us) };
+                self.state.lock().unwrap().stats.pointer.push_us(us);
             }
             Kind::Input => events(HostEvent::Input(self.id, Sample::decode_all(&payload)?)),
             Kind::KeyframeRequest => events(HostEvent::KeyframeRequested(self.id)),
@@ -347,6 +383,7 @@ struct Peer {
     reader: SecureReader<BufReader<TcpStream>>,
     writer: SecureWriter<TcpStream>,
     display: DisplayInfo,
+    draws_pointer: bool,
 }
 
 fn handshake(mut socket: TcpStream, shared: &Shared) -> io::Result<Peer> {
@@ -364,14 +401,15 @@ fn handshake(mut socket: TcpStream, shared: &Shared) -> io::Result<Peer> {
         return Err(bad("expected hello"));
     }
     let display = DisplayInfo::decode(&read_payload(&mut reader, &h)?)?;
+    let draws_pointer = h.flags & FLAG_DRAWS_POINTER != 0;
     writer.send(Header::new(Kind::Welcome), &[])?;
     socket.set_read_timeout(Some(PEER_TIMEOUT))?;
-    Ok(Peer { socket, reader, writer, display })
+    Ok(Peer { socket, reader, writer, display, draws_pointer })
 }
 
 fn run_session(peer: Peer, link: Link, shared: &Shared) -> io::Result<()> {
     priority::raise_thread();
-    let Peer { socket, mut reader, mut writer, display } = peer;
+    let Peer { socket, mut reader, mut writer, display, draws_pointer } = peer;
     let events = shared.events.clone();
     let max = match link {
         Link::Usb => shared.config.max_in_flight,
@@ -381,6 +419,9 @@ fn run_session(peer: Peer, link: Link, shared: &Shared) -> io::Result<()> {
     let session = Arc::new(Session {
         id: shared.ids.fetch_add(1, Ordering::Relaxed) + 1,
         link,
+        draws_pointer,
+        pointer: Mutex::default(),
+        pointer_timed: Mutex::default(),
         socket,
         out: tx,
         seq: AtomicU64::new(0),
@@ -429,10 +470,20 @@ fn run_session(peer: Peer, link: Link, shared: &Shared) -> io::Result<()> {
 
 fn write_loop(rx: Receiver<Out>, writer: &mut SecureWriter<TcpStream>, session: &Session, events: &EventSink) {
     let mut window = Instant::now();
+    // Goes ahead of any video that is still waiting.
+    let pointer = |writer: &mut SecureWriter<TcpStream>| {
+        let p = session.pointer.lock().unwrap().take();
+        p.map_or(Ok(()), |p| writer.send(p.header(), &[]))
+    };
     loop {
         match rx.recv_timeout(TICK.saturating_sub(window.elapsed())) {
             Ok(Out::Message(h, payload)) => {
-                if writer.send(h, &payload).is_err() {
+                if pointer(writer).is_err() || writer.send(h, &payload).is_err() {
+                    return;
+                }
+            }
+            Ok(Out::Pointer) => {
+                if pointer(writer).is_err() {
                     return;
                 }
             }

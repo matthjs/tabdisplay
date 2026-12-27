@@ -11,14 +11,18 @@
 
 use std::io::{self, Read};
 
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const HEADER_LEN: usize = 24;
 pub const TOKEN_LEN: usize = 32;
 /// Upper bound for one encoded frame.
 pub const MAX_VIDEO: usize = 16 * 1024 * 1024;
 /// Upper bound for every other message, so a bad peer can't make us allocate.
 pub const MAX_CONTROL: usize = 64 * 1024;
+/// Upper bound for a pointer image: 256 by 256 pixels and its dimensions.
+pub const MAX_POINTER_IMAGE: usize = 256 * 256 * 4 + PointerImage::HEAD;
 pub const FLAG_KEYFRAME: u8 = 1;
+/// In `Hello`: the tablet draws the mouse pointer itself.
+pub const FLAG_DRAWS_POINTER: u8 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -36,6 +40,11 @@ pub enum Kind {
     Settings = 12,
     Stats = 13,
     Input = 14,
+    /// The mouse pointer moved. Has no payload; see `PointerMove`.
+    Pointer = 15,
+    PointerImage = 16,
+    /// Tells the desktop how long a pointer movement took to show.
+    PointerShown = 17,
 }
 
 impl Kind {
@@ -55,6 +64,9 @@ impl Kind {
             12 => Settings,
             13 => Stats,
             14 => Input,
+            15 => Pointer,
+            16 => PointerImage,
+            17 => PointerShown,
             _ => return None,
         })
     }
@@ -87,7 +99,11 @@ impl Header {
     pub fn decode(b: &[u8; HEADER_LEN]) -> io::Result<Self> {
         let kind = Kind::from_u8(b[0]).ok_or_else(|| bad("unknown message kind"))?;
         let len = u32::from_le_bytes(b[4..8].try_into().unwrap());
-        let limit = if kind == Kind::Video { MAX_VIDEO } else { MAX_CONTROL };
+        let limit = match kind {
+            Kind::Video => MAX_VIDEO,
+            Kind::PointerImage => MAX_POINTER_IMAGE,
+            _ => MAX_CONTROL,
+        };
         if len as usize > limit {
             return Err(bad("message too large"));
         }
@@ -148,6 +164,91 @@ impl DisplayInfo {
             return Err(bad("implausible display info"));
         }
         Ok(d)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PointerState {
+    /// On another screen.
+    #[default]
+    Elsewhere = 0,
+    Visible = 1,
+    /// On this screen, but hidden by an app.
+    Hidden = 2,
+}
+
+impl PointerState {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Visible,
+            2 => Self::Hidden,
+            _ => Self::Elsewhere,
+        }
+    }
+}
+
+/// Where the mouse pointer is, from 0 to 1 within the picture. Travels in the
+/// header alone, to stay as small as possible.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PointerMove {
+    pub state: PointerState,
+    pub x: f32,
+    pub y: f32,
+    /// Desktop clock if it wants a `PointerShown` in reply, otherwise 0.
+    pub time_us: u64,
+}
+
+impl PointerMove {
+    pub fn header(&self) -> Header {
+        let mut h = Header::new(Kind::Pointer);
+        h.flags = self.state as u8;
+        h.seq = self.x.to_bits() as u64 | (self.y.to_bits() as u64) << 32;
+        h.time_us = self.time_us;
+        h
+    }
+
+    pub fn from_header(h: &Header) -> io::Result<Self> {
+        let (x, y) = (f32::from_bits(h.seq as u32), f32::from_bits((h.seq >> 32) as u32));
+        if !x.is_finite() || !y.is_finite() {
+            return Err(bad("pointer position isn't a number"));
+        }
+        Ok(Self { state: PointerState::from_u8(h.flags), x, y, time_us: h.time_us })
+    }
+}
+
+/// The mouse pointer's shape, as premultiplied RGBA.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerImage {
+    pub width: u32,
+    pub height: u32,
+    /// The pixel that does the pointing.
+    pub hot_x: u32,
+    pub hot_y: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl PointerImage {
+    const HEAD: usize = 16;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(Self::HEAD + self.rgba.len());
+        for v in [self.width, self.height, self.hot_x, self.hot_y] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&self.rgba);
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> io::Result<Self> {
+        let (head, rgba) = b.split_at_checked(Self::HEAD).ok_or_else(|| bad("short pointer image"))?;
+        let f = |i: usize| u32::from_le_bytes(head[i * 4..i * 4 + 4].try_into().unwrap());
+        let i = Self { width: f(0), height: f(1), hot_x: f(2), hot_y: f(3), rgba: rgba.to_vec() };
+        let side = 1..=256;
+        if !side.contains(&i.width) || !side.contains(&i.height) || rgba.len() != (i.width * i.height * 4) as usize {
+            return Err(bad("implausible pointer image"));
+        }
+        Ok(i)
     }
 }
 
@@ -269,6 +370,18 @@ mod tests {
         assert_eq!(StreamConfig::decode(&c.encode()).unwrap(), c);
         let s = ClientSettings { overlay: true, orientation: Orientation::Portrait, touch: true };
         assert_eq!(ClientSettings::decode(&s.encode()).unwrap(), s);
+    }
+
+    #[test]
+    fn pointer_round_trip() {
+        let m = PointerMove { state: PointerState::Visible, x: 0.25, y: 0.75, time_us: 77 };
+        let h = Header::decode(&m.header().encode()).unwrap();
+        assert_eq!(PointerMove::from_header(&h).unwrap(), m);
+        assert!(PointerMove::from_header(&PointerMove { x: f32::NAN, ..m }.header()).is_err());
+        let i = PointerImage { width: 2, height: 1, hot_x: 1, hot_y: 0, rgba: vec![9; 8] };
+        assert_eq!(PointerImage::decode(&i.encode()).unwrap(), i);
+        assert!(PointerImage::decode(&i.encode()[..20]).is_err());
+        assert!(PointerImage::decode(&PointerImage { width: 100_000, ..i }.encode()).is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! The tablet end of a session.
 
+use crate::priority::Prompt;
 use crate::protocol::*;
 use crate::secure::{self, SecureReader, SecureWriter, Token};
 use std::io::{self, BufReader, Read};
@@ -34,17 +35,19 @@ pub enum Incoming {
     Video(Header),
     Settings(ClientSettings),
     Stats(String),
+    Pointer(PointerMove),
+    PointerImage(PointerImage),
 }
 
 pub struct Client {
-    reader: Mutex<SecureReader<BufReader<TcpStream>>>,
+    reader: Mutex<SecureReader<BufReader<Prompt>>>,
     writer: Mutex<SecureWriter<TcpStream>>,
     socket: TcpStream,
     epoch: Instant,
 }
 
 impl Client {
-    pub fn connect(addr: SocketAddr, token: &Token, display: DisplayInfo) -> Result<Arc<Self>, ConnectError> {
+    pub fn connect(addr: SocketAddr, token: &Token, display: DisplayInfo, draws_pointer: bool) -> Result<Arc<Self>, ConnectError> {
         let mut s = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
         s.set_nodelay(true)?;
         s.set_read_timeout(Some(if addr.ip().is_loopback() { USB_HANDSHAKE_TIMEOUT } else { CONNECT_TIMEOUT }))?;
@@ -52,8 +55,10 @@ impl Client {
         crate::priority::raise_socket(&s);
         let keys = secure::connect(&mut s, token)?.map_err(ConnectError::Rejected)?;
         let mut writer = keys.writer(s.try_clone()?);
-        let mut reader = keys.reader(BufReader::with_capacity(256 * 1024, s.try_clone()?));
-        writer.send(Header::new(Kind::Hello), &display.encode())?;
+        let mut reader = keys.reader(BufReader::with_capacity(256 * 1024, Prompt(s.try_clone()?)));
+        let mut hello = Header::new(Kind::Hello);
+        hello.flags = if draws_pointer { FLAG_DRAWS_POINTER } else { 0 };
+        writer.send(hello, &display.encode())?;
         if Header::read(&mut reader)?.kind != Kind::Welcome {
             return Err(bad("unexpected reply to hello").into());
         }
@@ -93,6 +98,8 @@ impl Client {
                 Kind::Config => return Ok(Incoming::Config(StreamConfig::decode(&p)?)),
                 Kind::Settings => return Ok(Incoming::Settings(ClientSettings::decode(&p)?)),
                 Kind::Stats => return Ok(Incoming::Stats(String::from_utf8_lossy(&p).into_owned())),
+                Kind::Pointer => return Ok(Incoming::Pointer(PointerMove::from_header(&h)?)),
+                Kind::PointerImage => return Ok(Incoming::PointerImage(PointerImage::decode(&p)?)),
                 Kind::Pong => {}
                 _ => return Err(bad("unexpected message from desktop")),
             }
@@ -122,6 +129,13 @@ impl Client {
     /// `ago_us` is how long ago the frame reached the screen.
     pub fn rendered(&self, seq: u64, ago_us: u64) -> io::Result<()> {
         self.send(Header { seq, time_us: ago_us, ..Header::new(Kind::Rendered) }, &[])
+    }
+
+    /// Answers a timed `PointerMove`: `sent_us` is its timestamp and `us` how
+    /// long ago it showed. For the pen, which the tablet follows by itself,
+    /// `sent_us` is 0 and `us` the whole delay.
+    pub fn pointer_shown(&self, sent_us: u64, us: u64) -> io::Result<()> {
+        self.send(Header { seq: sent_us, time_us: us, ..Header::new(Kind::PointerShown) }, &[])
     }
 
     /// Sends touches and pen readings, already in the wire format of

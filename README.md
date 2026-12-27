@@ -4,6 +4,7 @@ Use an Android tablet as a fast second screen for your Mac, over USB-C or Wi-Fi.
 
 - **A real extra monitor.** Arrange it in System Settings like any other, or mirror your main screen.
 - **120 Hz** with hardware encoding and decoding. Frames are never queued: when something falls behind, TabDisplay skips to the newest picture.
+- **An instant pointer.** The tablet draws the mouse pointer itself instead of waiting for the video, and follows a hovering pen without asking the Mac first.
 - **Rotates with the tablet**, to a real portrait or landscape desktop.
 - **Plug in and go.** The Mac app installs the tablet app, connects, and reconnects if the cable is bumped.
 - **Wi-Fi without setup.** Plugging the cable in once pairs the tablet. After that it finds your Mac by itself, and moves to USB whenever you plug it in.
@@ -23,6 +24,15 @@ Measured on an M5 Pro Mac and a Galaxy Tab S9 in landscape, scrolling full-scree
 | Typical delay | 21 ms | 27 ms |
 | Delay for 95% of frames | under 28 ms | under 41 ms |
 
+The pointer doesn't travel with the video, so it is faster (Android 13 or later):
+
+| | USB-C | Wi-Fi |
+|---|---|---|
+| Mouse, still screen | about 14 ms | about 20 ms |
+| Mouse, while scrolling full-screen text | 14–24 ms | 20–25 ms |
+| Hovering pen, still screen | about 11 ms | about 11 ms |
+
+- Pointer times include the tablet's display system, which takes about 5 ms more than the video times above count.
 - Portrait is about 3 ms faster, because the tablet decodes it faster.
 - The delay is measured in software up to the tablet's display system, so it leaves out the panel itself.
 - Wi-Fi varies with the network, and the picture quality adapts to it. USB is steadier.
@@ -72,10 +82,10 @@ Fingers are ignored while the pen is in use, so your palm can rest on the screen
 | `crates/core` | Protocol, encryption, sessions, gestures, flow control and statistics, shared by both ends |
 | `crates/desktop` | The menu bar app: settings, tablet setup, session control |
 | `crates/android` | Makes the core available to the tablet app |
-| `native/macos` | Virtual display, screen capture, video encoding and pointer control, in Swift |
+| `native/macos` | Virtual display, screen capture, video encoding, and reading and controlling the pointer, in Swift |
 | `android` | The tablet app, in Kotlin |
 
-macOS has no public API for virtual displays, so TabDisplay uses the private `CGVirtualDisplay`. A macOS update could break it.
+macOS has no public API for virtual displays, so TabDisplay uses the private `CGVirtualDisplay`. It also uses private calls to notice when the pointer changes shape. A macOS update could break either.
 
 ## Build
 
