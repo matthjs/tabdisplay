@@ -57,7 +57,7 @@ impl Default for Settings {
             overlay: false,
             auto_connect: true,
             wifi: true,
-            touch: false,
+            touch: true,
         }
     }
 }

@@ -8,7 +8,7 @@ Use an Android tablet as a fast second screen for your Mac, over USB-C or Wi-Fi.
 - **Plug in and go.** The Mac app installs the tablet app, connects, and reconnects if the cable is bumped.
 - **Wi-Fi without setup.** Plugging the cable in once pairs the tablet. After that it finds your Mac by itself, and moves to USB whenever you plug it in.
 - **Encrypted**, over Wi-Fi and USB alike.
-- **Touch and pen** (off by default). Tap, drag, scroll and right-click with your fingers, or draw with an S Pen with pressure and tilt.
+- **Touch and pen.** Tap, drag, scroll and right-click with your fingers, or draw with an S Pen with pressure and tilt.
 - **Idle means idle.** When nothing on the screen changes, no video is sent.
 
 Built and tested with a Galaxy Tab S9 on Android 16 and an Apple silicon Mac. Windows and Linux are planned.
@@ -44,7 +44,7 @@ Everything else is in the menu bar icon: text size, refresh rate, quality, rotat
 
 ## Touch and pen
 
-Turn on **Touch and S Pen** in the menu bar, then allow TabDisplay under **Accessibility** in the Mac's privacy settings.
+The first time you touch the tablet, macOS asks you to allow TabDisplay under **Accessibility** in the privacy settings. If you only want a display, turn off **Touch and S Pen** in the menu bar.
 
 | On the tablet | On the Mac |
 |---|---|
