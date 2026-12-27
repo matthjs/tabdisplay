@@ -1,7 +1,10 @@
 package io.github.matthjs.tabdisplay
 
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.Typeface
@@ -37,6 +40,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var finder: Finder
     private lateinit var wifiLock: WifiManager.WifiLock
     private val lock = Any()
+
+    /** Android notices an unplugged cable about two seconds before adb does. */
+    private val unplugged = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            synchronized(lock) { worker }?.usbGone()
+        }
+    }
     private var worker: Worker? = null
     @Volatile private var token: ByteArray? = null
     @Volatile private var size = Size(0, 0)
@@ -54,6 +64,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         token = parseToken(getPreferences(MODE_PRIVATE).getString("token", null))
         readToken(intent)
         say(if (token == null) getString(R.string.first_run) else getString(R.string.waiting))
+    }
+
+    override fun onStart() {
+        super.onStart()
+        registerReceiver(unplugged, IntentFilter(Intent.ACTION_POWER_DISCONNECTED))
+    }
+
+    override fun onStop() {
+        unregisterReceiver(unplugged)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -222,9 +242,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
 
         /** The cable was plugged in: move over from Wi-Fi, which is slower. */
-        fun usbReady() {
+        fun usbReady() = leave(wifi = true)
+
+        /** The cable was unplugged: look for the computer again right away. */
+        fun usbGone() = leave(wifi = false)
+
+        private fun leave(wifi: Boolean) {
             val c = connection
-            if (c > 0 && onWifi) thread(name = "td-switch") { Native.close(c) }
+            if (c > 0 && onWifi == wifi) thread(name = "td-switch") { Native.close(c) }
         }
 
         fun sizeChanged(s: Size) {
