@@ -114,9 +114,9 @@ class PenPath(
 
     private companion object {
         /** Slower than this share of the width per second, the pen is being lifted, not moved. */
-        const val MIN_SPEED = 0.12f
+        const val MIN_SPEED = 0.28f
         /** The glide covers this many milliseconds' worth of movement in all. */
-        const val GLIDE_MS = 110f
+        const val GLIDE_MS = 40f
         const val CATCH_UP_MS = 35f
         const val MAX_GAP_MS = 700L
     }
