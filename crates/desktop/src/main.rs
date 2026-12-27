@@ -13,6 +13,7 @@ use adb::{Adb, Tablet};
 use config::{Mode, Quality, Rotation, Scale, Settings};
 use controller::{Msg, Status};
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tabdisplay_core::host::{Host, HostConfig, Listener};
 use tabdisplay_core::secure::{public_id, Token};
@@ -171,12 +172,14 @@ impl Ui {
         self.status.set_text(match s {
             Status::Waiting(Tablet::None) => "Open TabDisplay on your tablet, or plug it in".to_string(),
             Status::Waiting(Tablet::Unauthorized) => "Tap Allow on your tablet".to_string(),
+            Status::Waiting(Tablet::Stuck) => "Unplug the cable and plug it back in".to_string(),
             Status::Waiting(Tablet::Preparing) => "Setting up your tablet…".to_string(),
             Status::Waiting(Tablet::Ready) => "Tablet ready".to_string(),
             Status::Waiting(Tablet::Problem(p)) => format!("Tablet problem: {p}"),
             Status::NeedsPermission => "Allow Screen Recording to start".to_string(),
             Status::Starting => "Starting…".to_string(),
-            Status::Streaming { link, width, height, fps } => format!("{link} · {width} × {height} · {fps} Hz"),
+            Status::Streaming { replug: true, .. } => "Wi-Fi · replug the cable to use USB".to_string(),
+            Status::Streaming { link, width, height, fps, .. } => format!("{link} · {width} × {height} · {fps} Hz"),
             Status::Failed(e) => format!("Retrying: {e}"),
         });
     }
@@ -228,7 +231,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let input = input::start(settings.touch, move |needed| {
         let _ = p.send_event(AppEvent::InputPermission(needed));
     });
+    let on_wifi = Arc::new(AtomicBool::new(false));
+    let w = on_wifi.clone();
     let control = controller::start(settings.clone(), input, move |s| {
+        w.store(matches!(s, Status::Streaming { link: Link::Wifi, .. }), Ordering::Relaxed);
         let _ = proxy.send_event(AppEvent::Status(s));
     });
     let c = control.clone();
@@ -245,7 +251,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .inspect_err(|e| log!("{e}"))?;
     let mut wifi = settings.wifi.then(|| Wifi::start(&host, &token)).flatten();
     let c = control.clone();
-    let adb = Adb::start(usb.port(), token, settings.auto_connect, move |t| c.send(Msg::Tablet(t)));
+    let adb = Adb::start(usb.port(), token, settings.auto_connect, on_wifi, move |t| c.send(Msg::Tablet(t)));
     if adb.is_none() {
         control.send(Msg::Tablet(Tablet::Problem("Android platform-tools (adb) not found".into())));
     }

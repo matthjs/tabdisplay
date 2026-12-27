@@ -38,7 +38,8 @@ pub enum Status {
     Waiting(Tablet),
     NeedsPermission,
     Starting,
-    Streaming { link: Link, width: u32, height: u32, fps: u32 },
+    /// `replug` if the cable is in but hangs, so this runs over Wi-Fi.
+    Streaming { link: Link, width: u32, height: u32, fps: u32, replug: bool },
     Failed(String),
 }
 
@@ -223,6 +224,9 @@ impl Controller {
                 self.tablet = t;
                 if self.session.is_none() {
                     self.set_status(Status::Waiting(self.tablet.clone()));
+                } else if let Status::Streaming { link: Link::Wifi, width, height, fps, .. } = self.status {
+                    let replug = self.tablet == Tablet::Stuck;
+                    self.set_status(Status::Streaming { link: Link::Wifi, width, height, fps, replug });
                 }
             }
             Msg::StreamFailed(generation, code) if generation == self.generation => {
@@ -310,7 +314,7 @@ impl Controller {
         .map_err(|code| format!("screen capture error {code}"))?;
         *self.active.lock().unwrap() = Some(stream);
         let _ = self.input.send(InputMsg::Target(Some(display)));
-        self.set_status(Status::Streaming { link: session.link, width, height, fps });
+        self.set_status(Status::Streaming { link: session.link, width, height, fps, replug: session.link == Link::Wifi && self.tablet == Tablet::Stuck });
         Ok(())
     }
 }

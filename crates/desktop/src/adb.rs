@@ -31,7 +31,24 @@ pub enum Tablet {
     Unauthorized,
     Preparing,
     Ready,
+    /// Plugged in, but its debugging link hangs. Only replugging helps.
+    Stuck,
     Problem(String),
+}
+
+/// How often to check that a tablet on the cable really uses it.
+const WATCH_EVERY: Duration = Duration::from_secs(3);
+/// Tries per connection, so a cable that doesn't work can't interrupt Wi-Fi
+/// forever.
+const MAX_TRIES: u32 = 4;
+
+#[derive(Default)]
+struct Watch {
+    /// How many checks in a row a tablet was offline.
+    offline: u32,
+    /// Checks and tries while streaming over Wi-Fi with the cable in.
+    waited: u32,
+    tries: u32,
 }
 
 pub struct Adb {
@@ -40,6 +57,9 @@ pub struct Adb {
     token: Mutex<String>,
     auto: AtomicBool,
     ready: Mutex<Vec<String>>,
+    offline: AtomicBool,
+    /// Set while a tablet streams over Wi-Fi.
+    on_wifi: Arc<AtomicBool>,
     notify: Box<dyn Fn(Tablet) + Send + Sync>,
 }
 
@@ -74,6 +94,7 @@ impl Adb {
         port: u16,
         token: [u8; TOKEN_LEN],
         auto: bool,
+        on_wifi: Arc<AtomicBool>,
         notify: impl Fn(Tablet) + Send + Sync + 'static,
     ) -> Option<Arc<Self>> {
         let adb = Arc::new(Self {
@@ -82,6 +103,8 @@ impl Adb {
             token: Mutex::new(hex(&token)),
             auto: AtomicBool::new(auto),
             ready: Mutex::default(),
+            offline: AtomicBool::new(false),
+            on_wifi,
             notify: Box::new(notify),
         });
         let a = adb.clone();
@@ -92,11 +115,58 @@ impl Adb {
                     log!("adb: {e}");
                 }
                 a.ready.lock().unwrap().clear();
+                a.offline.store(false, Ordering::Relaxed);
                 (a.notify)(Tablet::None);
                 thread::sleep(Duration::from_secs(2));
             })
             .ok()?;
+        let a = adb.clone();
+        thread::Builder::new()
+            .name("td-usb-watch".into())
+            .spawn(move || {
+                let mut w = Watch::default();
+                loop {
+                    thread::sleep(WATCH_EVERY);
+                    a.watch(&mut w);
+                }
+            })
+            .ok()?;
         Some(adb)
+    }
+
+    /// Gets a tablet that is plugged in onto the cable if that didn't work the
+    /// first time.
+    fn watch(&self, w: &mut Watch) {
+        w.offline = if self.offline.load(Ordering::Relaxed) { w.offline + 1 } else { 0 };
+        match w.offline {
+            // Tablets are briefly offline while connecting, so wait first.
+            2 | 4 => {
+                log!("the tablet's USB link is offline; reconnecting it");
+                let _ = self.run(&["reconnect", "offline"]);
+            }
+            6 => {
+                log!("the tablet's USB link hangs; the cable has to be replugged");
+                (self.notify)(Tablet::Stuck);
+            }
+            _ => {}
+        }
+        let ready = self.ready.lock().unwrap().clone();
+        if ready.is_empty() || !self.on_wifi.load(Ordering::Relaxed) || !self.auto.load(Ordering::Relaxed) {
+            w.waited = 0;
+            if ready.is_empty() {
+                w.tries = 0;
+            }
+            return;
+        }
+        w.waited += 1;
+        if w.waited >= 2 && w.tries < MAX_TRIES {
+            w.waited = 0;
+            w.tries += 1;
+            log!("on Wi-Fi although the cable is in; trying USB again");
+            for serial in &ready {
+                self.prepare(serial, false);
+            }
+        }
     }
 
     /// Uses a new pairing secret from the next connection on.
@@ -159,7 +229,9 @@ impl Adb {
             ready.extend(new.iter().cloned());
             new
         };
-        if self.ready.lock().unwrap().is_empty() {
+        let ready = !self.ready.lock().unwrap().is_empty();
+        self.offline.store(!ready && devices.iter().any(|d| d.1 == "offline"), Ordering::Relaxed);
+        if !ready {
             let waiting = devices.iter().any(|d| d.1 == "unauthorized");
             (self.notify)(if waiting { Tablet::Unauthorized } else { Tablet::None });
         }
