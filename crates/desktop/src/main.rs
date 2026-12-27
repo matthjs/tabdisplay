@@ -209,6 +209,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        // Starting must not take the keyboard away from what the user is doing.
+        event_loop.set_activate_ignoring_other_apps(false);
     }
     let proxy = event_loop.create_proxy();
     let p = proxy.clone();

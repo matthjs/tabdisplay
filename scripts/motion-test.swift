@@ -5,7 +5,8 @@ import QuartzCore
 
 let seconds = CommandLine.arguments.dropFirst().first.flatMap(Double.init) ?? 15
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
+// Never takes the keyboard, so the Mac stays usable during a test.
+app.setActivationPolicy(.prohibited)
 guard let screen = NSScreen.screens.first(where: { $0.localizedName.contains("TabDisplay") }) else {
     print("no TabDisplay monitor found")
     exit(1)
