@@ -55,7 +55,8 @@ impl Client {
         crate::priority::raise_socket(&s);
         let keys = secure::connect(&mut s, token)?.map_err(ConnectError::Rejected)?;
         let mut writer = keys.writer(s.try_clone()?);
-        let mut reader = keys.reader(BufReader::with_capacity(256 * 1024, Prompt(s.try_clone()?)));
+        let prompt = Prompt { socket: s.try_clone()?, usb: addr.ip().is_loopback() };
+        let mut reader = keys.reader(BufReader::with_capacity(256 * 1024, prompt));
         let mut hello = Header::new(Kind::Hello);
         hello.flags = if draws_pointer { FLAG_DRAWS_POINTER } else { 0 };
         writer.send(hello, &display.encode())?;

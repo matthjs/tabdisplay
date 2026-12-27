@@ -19,6 +19,10 @@ use tabdisplay_core::Link;
 const DISPLAY_GRACE: Duration = Duration::from_secs(8);
 /// Rotation reports several sizes in a row; act on the last.
 const SETTLE: Duration = Duration::from_millis(120);
+/// The virtual display's refresh rate. macOS redraws a virtual display only
+/// every other time next to some monitors, such as one at 144 Hz, so a display
+/// at 120 Hz would deliver 60 frames. The stream limits the rate itself.
+const DISPLAY_HZ: u32 = 240;
 const RETRY: Duration = Duration::from_secs(2);
 
 pub enum Msg {
@@ -284,7 +288,7 @@ impl Controller {
                     self.display = Display::new(mm(long), mm(short));
                 }
                 let d = self.display.as_mut().ok_or("macOS refused to create a virtual display")?;
-                let id = d.configure(px, pt, fps).ok_or("macOS refused this display size")?;
+                let id = d.configure(px, pt, DISPLAY_HZ).or_else(|| d.configure(px, pt, fps)).ok_or("macOS refused this display size")?;
                 (id, info.width / 2 * 2, info.height / 2 * 2)
             }
         };

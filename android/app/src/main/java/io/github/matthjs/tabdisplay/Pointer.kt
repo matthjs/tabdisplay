@@ -8,7 +8,9 @@ import android.view.SurfaceControl
 import android.view.SurfaceView
 import java.nio.ByteBuffer
 import java.time.Duration
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * Draws the computer's mouse pointer in a layer of its own, above the video.
@@ -20,6 +22,13 @@ import java.util.concurrent.Executors
 class Pointer(private val connection: Long, private val video: SurfaceView) {
     private val layer = SurfaceControl.Builder().setName("TabDisplay pointer").setParent(video.surfaceControl).build()
     private val reports = Executors.newSingleThreadExecutor()
+    /** The system may still report on a movement after `release`. */
+    private val untilReleased = Executor {
+        try {
+            reports.execute(it)
+        } catch (_: RejectedExecutionException) {
+        }
+    }
     private var state = ELSEWHERE
     private var hasImage = false
     private var hotX = 0
@@ -91,7 +100,7 @@ class Pointer(private val connection: Long, private val video: SurfaceView) {
         SurfaceControl.Transaction().use { t ->
             locate(t)
             if (sent != null && state == VISIBLE && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-                t.addTransactionCompletedListener(reports) { stats ->
+                t.addTransactionCompletedListener(untilReleased) { stats ->
                     val fence = stats.presentFence
                     fence.await(Duration.ofMillis(100))
                     val shown = fence.signalTime

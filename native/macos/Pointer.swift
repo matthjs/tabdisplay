@@ -1,7 +1,7 @@
 import AppKit
 import CoreGraphics
 
-@_silgen_name("CGCursorIsVisible") private func cursorIsVisible() -> UInt32
+@_silgen_name("CGCursorIsVisible") func cursorIsVisible() -> UInt32
 // Private, like the virtual display. The seed changes whenever the pointer's
 // shape does; reading it costs almost nothing, unlike reading the shape.
 @_silgen_name("CGSCurrentCursorSeed") private func cursorSeed() -> Int32
@@ -45,6 +45,7 @@ final class PointerTracker {
         var seed: Int32?, scale: CGFloat = 0
         var image = [UInt8]()
         var movedAt = DispatchTime.now().uptimeNanoseconds
+        var elsewhere = CGPoint.zero
         while !lock.withLock({ stopping }) {
             if boundsAge == 0 { bounds = CGDisplayBounds(display) }
             boundsAge = (boundsAge + 1) % 64
@@ -58,6 +59,11 @@ final class PointerTracker {
                         autoreleasepool { sendImage(s, &image) }
                     }
                 }
+                if state == .elsewhere, at != elsewhere {
+                    // It may be on its way here.
+                    elsewhere = at
+                    movedAt = DispatchTime.now().uptimeNanoseconds
+                }
                 if last == nil || last!.1 != state || (state != .elsewhere && last!.0 != at) {
                     last = (at, state)
                     movedAt = DispatchTime.now().uptimeNanoseconds
@@ -66,8 +72,9 @@ final class PointerTracker {
                 }
             }
             // Check often while it moves and rest when it doesn't.
+            let away = last?.1 == .elsewhere
             let still = (DispatchTime.now().uptimeNanoseconds - movedAt) / 1_000_000
-            usleep(still < 300 ? 2_000 : still < 10_000 ? 8_000 : 25_000)
+            usleep(still < 300 && !away ? 2_000 : still < 10_000 ? 8_000 : 25_000)
         }
     }
 

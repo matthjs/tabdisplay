@@ -34,14 +34,15 @@ enum Input {
         case 3: type = right ? .rightMouseUp : .leftMouseUp
         default: type = .mouseMoved
         }
-        let to = place(display, x, y)
-        let from = CGEvent(source: nil)?.location ?? to
-        guard let e = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: to,
+        guard let e = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: place(display, x, y),
                               mouseButton: right ? .right : .left) else { return }
         e.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
-        // Without a distance, macOS keeps the pointer hidden after typing.
-        e.setDoubleValueField(.mouseEventDeltaX, value: Double(to.x - from.x))
-        e.setDoubleValueField(.mouseEventDeltaY, value: Double(to.y - from.y))
+        if cursorIsVisible() == 0 {
+            // macOS hides the pointer while you type, and only a move over some
+            // distance brings it back. Only then: a distance also shifts where
+            // the event lands, so the next one has to put it right.
+            e.setDoubleValueField(.mouseEventDeltaX, value: 1)
+        }
         if let pen {
             // What a drawing tablet sends, so apps read pressure and tilt.
             e.setIntegerValueField(.mouseEventSubtype, value: tabletPoint)

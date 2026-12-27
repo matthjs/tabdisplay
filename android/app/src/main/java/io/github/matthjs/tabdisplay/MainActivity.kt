@@ -189,7 +189,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (c <= 0 || !w.wantsTouch || veil.visibility == View.VISIBLE) return false
         w.awake?.used()
         // First, so a slow connection can't hold it up.
-        if (e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER) penPath.event(e)
+        val tool = e.getToolType(0)
+        if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) penPath.event(e)
         touch.send(c, e)
         return true
     }
@@ -365,7 +366,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
             while (running) {
                 val kind = Native.next(c, meta)
-                if (kind != Native.STATS) awake?.used()
+                if (kind == Native.VIDEO) awake?.frame() else if (kind != Native.STATS) awake?.used()
                 when (kind) {
                     Native.VIDEO -> {
                         val len = meta[1].toInt()

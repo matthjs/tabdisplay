@@ -38,6 +38,9 @@ final class Stream: NSObject, SCStreamOutput, SCStreamDelegate {
     private var held: Frame?
     private var last: CVPixelBuffer?
     private var lastEncoded = DispatchTime.now()
+    /// Least time between frames, if this class has to limit the rate.
+    private var minimumGap: DispatchTimeInterval?
+    private var paceTimerRunning = false
     private var refineTimerRunning = false
     private var refinements = 0
     private var activity: NSObjectProtocol?
@@ -86,8 +89,16 @@ final class Stream: NSObject, SCStreamOutput, SCStreamDelegate {
         let c = SCStreamConfiguration()
         c.width = width
         c.height = height
-        // An exact 1/120 interval would lose frames that arrive a hair early.
-        c.minimumFrameInterval = fps >= 120 ? CMTime(value: 1, timescale: 240) : CMTime(value: 1, timescale: CMTimeScale(fps + 2))
+        if (CGDisplayCopyDisplayMode(id)?.refreshRate ?? 0) > Double(fps) * 1.5 {
+            // The tablet's screen runs faster than needed on purpose. Given a
+            // limit, macOS would hold every frame back, so apply it here.
+            let gap = DispatchTimeInterval.microseconds(1_000_000 / fps * (fps >= 120 ? 75 : 97) / 100)
+            queue.sync { minimumGap = gap }
+            c.minimumFrameInterval = .zero
+        } else {
+            // The exact interval would lose frames that arrive a hair early.
+            c.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps >= 120 ? fps * 2 : fps + 2))
+        }
         // The encoder's native format, so nothing has to be converted.
         c.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         c.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
@@ -169,6 +180,11 @@ final class Stream: NSObject, SCStreamOutput, SCStreamDelegate {
             callbacks.skipped(callbacks.context)
         }
         refinements = 0
+        if let minimumGap, .now() < lastEncoded + minimumGap {
+            held = f
+            pace(until: lastEncoded + minimumGap)
+            return
+        }
         if callbacks.begin(callbacks.context, false) { encode(f) } else { held = f }
     }
 
@@ -195,6 +211,16 @@ final class Stream: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         scheduleRefinement()
+    }
+
+    /// Sends the held frame once the next one is due.
+    private func pace(until: DispatchTime) {
+        guard !paceTimerRunning else { return }
+        paceTimerRunning = true
+        queue.asyncAfter(deadline: until) { [weak self] in
+            self?.paceTimerRunning = false
+            self?.slotFree()
+        }
     }
 
     private func resend() {

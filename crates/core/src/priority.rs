@@ -33,18 +33,21 @@ pub fn raise_socket(s: &TcpStream) {
     }
 }
 
-/// Confirms everything it receives at once.
+/// Reads a connection, confirming everything at once if it runs through adb.
 ///
 /// adb holds a small message back until the previous one is confirmed, and
 /// Linux delays confirmations by up to 40 ms in case it can combine them.
 /// Together they make a moving pointer stutter whenever no video is flowing.
-pub struct Prompt(pub TcpStream);
+pub struct Prompt {
+    pub socket: TcpStream,
+    pub usb: bool,
+}
 
 impl Read for Prompt {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.0.read(buf)?;
+        let n = self.socket.read(buf)?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
+        if self.usb {
             use std::os::fd::AsRawFd;
             const IPPROTO_TCP: i32 = 6;
             const TCP_QUICKACK: i32 = 12;
@@ -52,7 +55,7 @@ impl Read for Prompt {
                 fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
             }
             // Linux forgets this setting again, so it needs repeating.
-            unsafe { setsockopt(self.0.as_raw_fd(), IPPROTO_TCP, TCP_QUICKACK, &1, 4) };
+            unsafe { setsockopt(self.socket.as_raw_fd(), IPPROTO_TCP, TCP_QUICKACK, &1, 4) };
         }
         Ok(n)
     }

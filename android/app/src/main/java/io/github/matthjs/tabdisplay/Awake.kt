@@ -24,6 +24,7 @@ class Awake(video: SurfaceView) {
     private val layer = SurfaceControl.Builder().setName("TabDisplay awake").setParent(video.surfaceControl).build()
     private val timer = Executors.newSingleThreadScheduledExecutor()
     @Volatile private var usedAt = SystemClock.uptimeMillis()
+    private var frameAt = 0L
     private var odd = false
 
     init {
@@ -38,7 +39,17 @@ class Awake(video: SurfaceView) {
         timer.scheduleWithFixedDelay(::nudge, EVERY_MS, EVERY_MS, TimeUnit.MILLISECONDS)
     }
 
-    /** Something moved, or is about to. */
+    /**
+     * A frame arrived. Only several in a row count as movement, or the clock in
+     * the menu bar would never let the screen rest.
+     */
+    fun frame() {
+        val now = SystemClock.uptimeMillis()
+        if (now - frameAt < 50) usedAt = now
+        frameAt = now
+    }
+
+    /** The pointer, the pen or a finger moved. */
     fun used() {
         usedAt = SystemClock.uptimeMillis()
     }
