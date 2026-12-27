@@ -199,3 +199,23 @@ fn only_wifi_adapts_its_bitrate() {
         assert_eq!(connected(&rig.rx).choose_bitrate(100_000_000), want * 1_000_000);
     }
 }
+
+#[test]
+fn input_reaches_the_host_in_order() {
+    use tabdisplay_core::input::{Phase, Sample, Tool};
+    let rig = rig(Link::Wifi, 3);
+    let c = rig.connect(TOKEN).unwrap();
+    let mut sent = Vec::new();
+    let mut bytes = Vec::new();
+    for i in 0..5u32 {
+        let s = Sample {
+            tool: Tool::Pen, phase: Phase::Move, id: 0, button: false, x: i as f32 / 10.0, y: 0.5, pressure: 0.5,
+            tilt_x: 0.0, tilt_y: 0.0, time_ms: i,
+        };
+        s.encode(&mut bytes);
+        sent.push(s);
+    }
+    c.input(&bytes).unwrap();
+    let got = wait(&rig.rx, |e| if let HostEvent::Input(_, s) = e { Some(s) } else { None });
+    assert_eq!(got, sent);
+}

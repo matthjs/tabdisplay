@@ -3,6 +3,7 @@
 
 use crate::adb::Tablet;
 use crate::config::{desktop_size, fit, Mode, Settings};
+use crate::input::InputMsg;
 use crate::log;
 use crate::platform::{self, Display, Stream, StreamParams};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -51,6 +52,7 @@ struct Controller {
     generation: u64,
     status: Status,
     tx: Sender<Msg>,
+    input: Sender<InputMsg>,
     notify: Box<dyn Fn(Status) + Send>,
 }
 
@@ -58,16 +60,21 @@ struct Controller {
 pub struct Handle {
     tx: Sender<Msg>,
     active: Active,
+    input: Sender<InputMsg>,
 }
 
 impl Handle {
     pub fn send(&self, m: Msg) {
-        // Freed slots skip the controller, so a busy one never adds delay.
+        // These skip the controller, so a busy one never adds delay.
         match m {
             Msg::Host(HostEvent::SlotFree(_)) => {
                 if let Some(s) = self.active.lock().unwrap().as_ref() {
                     s.slot_free();
                 }
+                return;
+            }
+            Msg::Host(HostEvent::Input(_, samples)) => {
+                let _ = self.input.send(InputMsg::Samples(samples));
                 return;
             }
             Msg::Host(HostEvent::Bitrate(_, bitrate)) => {
@@ -90,10 +97,10 @@ impl Handle {
     }
 }
 
-pub fn start(settings: Settings, notify: impl Fn(Status) + Send + 'static) -> Handle {
+pub fn start(settings: Settings, input: Sender<InputMsg>, notify: impl Fn(Status) + Send + 'static) -> Handle {
     let (tx, rx) = channel();
     let active = Active::default();
-    let handle = Handle { tx: tx.clone(), active: active.clone() };
+    let handle = Handle { tx: tx.clone(), active: active.clone(), input: input.clone() };
     let c = Controller {
         settings,
         active,
@@ -105,6 +112,7 @@ pub fn start(settings: Settings, notify: impl Fn(Status) + Send + 'static) -> Ha
         generation: 0,
         status: Status::Waiting(Tablet::None),
         tx,
+        input,
         notify: Box::new(notify),
     };
     thread::Builder::new().name("td-control".into()).spawn(move || c.run(rx)).expect("controller thread");
@@ -193,6 +201,9 @@ impl Controller {
             Msg::Host(_) => {}
             Msg::Settings(new) => {
                 let restart = new.restarts_stream(&self.settings);
+                if new.touch != self.settings.touch {
+                    let _ = self.input.send(InputMsg::Enabled(new.touch));
+                }
                 let client = new.client() != self.settings.client();
                 self.settings = new;
                 if let Some((s, _)) = &self.session {
@@ -227,6 +238,7 @@ impl Controller {
     }
 
     fn stop_stream(&mut self) {
+        let _ = self.input.send(InputMsg::Target(None));
         // Taken out first, so the lock isn't held while the stream shuts down.
         let s = self.active.lock().unwrap().take();
         drop(s);
@@ -285,6 +297,7 @@ impl Controller {
         })
         .map_err(|code| format!("screen capture error {code}"))?;
         *self.active.lock().unwrap() = Some(stream);
+        let _ = self.input.send(InputMsg::Target(Some(display)));
         self.set_status(Status::Streaming { link: session.link, width, height, fps });
         Ok(())
     }

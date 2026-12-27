@@ -1,6 +1,7 @@
 //! The desktop end: accepts a tablet, authenticates it and streams video to it.
 
 use crate::flow::FlowControl;
+use crate::input::Sample;
 use crate::priority;
 use crate::protocol::*;
 use crate::rate::RateControl;
@@ -31,6 +32,7 @@ pub enum HostEvent {
     /// The tablet was rotated or resized.
     Display(u64, DisplayInfo),
     KeyframeRequested(u64),
+    Input(u64, Vec<Sample>),
     /// A frame slot opened up, so a skipped frame can be sent now.
     SlotFree(u64),
     /// The network can carry more or less than before.
@@ -211,6 +213,7 @@ impl Session {
                     }
                 }
             }
+            Kind::Input => events(HostEvent::Input(self.id, Sample::decode_all(&payload)?)),
             Kind::KeyframeRequest => events(HostEvent::KeyframeRequested(self.id)),
             Kind::Ping => {
                 let mut r = Header::new(Kind::Pong);

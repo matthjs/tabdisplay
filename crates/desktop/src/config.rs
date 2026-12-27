@@ -43,6 +43,7 @@ pub struct Settings {
     pub overlay: bool,
     pub auto_connect: bool,
     pub wifi: bool,
+    pub touch: bool,
 }
 
 impl Default for Settings {
@@ -56,6 +57,7 @@ impl Default for Settings {
             overlay: false,
             auto_connect: true,
             wifi: true,
+            touch: false,
         }
     }
 }
@@ -74,6 +76,7 @@ impl Settings {
     pub fn client(&self) -> ClientSettings {
         ClientSettings {
             overlay: self.overlay,
+            touch: self.touch,
             orientation: match self.rotation {
                 Rotation::Auto => Orientation::Auto,
                 Rotation::Landscape => Orientation::Landscape,

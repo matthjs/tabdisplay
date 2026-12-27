@@ -13,6 +13,8 @@ import android.os.Bundle
 import android.os.Process
 import android.util.Log
 import android.view.Gravity
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -38,6 +40,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var statsView: TextView
 
     private lateinit var finder: Finder
+    private lateinit var touch: Touch
     private lateinit var wifiLock: WifiManager.WifiLock
     private val lock = Any()
 
@@ -55,6 +58,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         buildViews()
+        touch = Touch(video)
         useFastestScreenMode()
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         finder = Finder(this, getPreferences(MODE_PRIVATE))
@@ -160,6 +164,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        // Deliver readings as they happen instead of once per screen refresh.
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) root.requestUnbufferedDispatch(e)
+        return forward(e) || super.dispatchTouchEvent(e)
+    }
+
+    override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_HOVER_ENTER) root.requestUnbufferedDispatch(InputDevice.SOURCE_STYLUS)
+        return forward(e) || super.dispatchGenericMotionEvent(e)
+    }
+
+    private fun forward(e: MotionEvent): Boolean {
+        val w = synchronized(lock) { worker } ?: return false
+        val c = w.connection
+        if (c <= 0 || !w.wantsTouch || veil.visibility == View.VISIBLE) return false
+        touch.send(c, e)
+        return true
+    }
+
     private fun resized(new: Size) {
         if (new.w <= 0 || new.h <= 0 || new == size) return
         size = new
@@ -215,7 +238,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     /** Connects, receives and reconnects for as long as the surface exists. */
     private inner class Worker(private val surface: Surface) {
         @Volatile private var running = true
-        @Volatile private var connection = 0L
+        @Volatile var connection = 0L
+            private set
+        @Volatile var wantsTouch = false
+            private set
         @Volatile private var onWifi = false
         private var decoder: Decoder? = null
         private lateinit var thread: Thread
@@ -334,6 +360,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     }
                     Native.SETTINGS -> {
                         val show = meta[0] != 0L
+                        wantsTouch = meta[2] != 0L
                         val turn = when (meta[1]) {
                             1L -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                             2L -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT

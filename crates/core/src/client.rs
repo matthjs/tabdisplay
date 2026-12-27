@@ -124,6 +124,12 @@ impl Client {
         self.send(Header { seq, time_us: ago_us, ..Header::new(Kind::Rendered) }, &[])
     }
 
+    /// Sends touches and pen readings, already in the wire format of
+    /// `input::Sample`.
+    pub fn input(&self, samples: &[u8]) -> io::Result<()> {
+        self.send(Header::new(Kind::Input), samples)
+    }
+
     pub fn request_keyframe(&self) -> io::Result<()> {
         self.send(Header::new(Kind::KeyframeRequest), &[])
     }

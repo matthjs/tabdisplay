@@ -21,6 +21,7 @@ object Native {
     @JvmStatic external fun sendDisplay(handle: Long, w: Int, h: Int, dpi: Int, hz: Int)
     @JvmStatic external fun decoded(handle: Long, seq: Long, tookUs: Long)
     @JvmStatic external fun rendered(handle: Long, seq: Long, agoUs: Long)
+    @JvmStatic external fun input(handle: Long, samples: ByteBuffer, len: Int)
     @JvmStatic external fun requestKeyframe(handle: Long)
     @JvmStatic external fun close(handle: Long)
 }

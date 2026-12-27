@@ -5,6 +5,7 @@
 mod adb;
 mod config;
 mod controller;
+mod input;
 mod log;
 mod platform;
 
@@ -36,6 +37,7 @@ fn limit(name: &str, default: usize) -> usize {
 enum AppEvent {
     Menu(MenuId),
     Status(Status),
+    InputPermission(bool),
 }
 
 /// Everything that makes this computer reachable over Wi-Fi.
@@ -92,6 +94,8 @@ impl<T: Copy + PartialEq> Choice<T> {
 struct Ui {
     status: MenuItem,
     permission: MenuItem,
+    input_permission: MenuItem,
+    touch: CheckMenuItem,
     mode: Choice<Mode>,
     scale: Choice<Scale>,
     fps: Choice<u32>,
@@ -111,6 +115,8 @@ impl Ui {
         Ok(Self {
             status: MenuItem::new("Starting…", false, None),
             permission: MenuItem::new("Open Screen Recording Settings…", false, None),
+            input_permission: MenuItem::new("Allow touch in Accessibility Settings…", false, None),
+            touch: CheckMenuItem::new("Touch and S Pen", true, s.touch, None),
             mode: Choice::new("Display", s.mode, &[("Extend the desktop", Mode::Extend), ("Mirror this Mac", Mode::Mirror)])?,
             scale: Choice::new(
                 "Text size",
@@ -145,9 +151,9 @@ impl Ui {
     fn show(&mut self) -> Result<(), Box<dyn Error>> {
         let sep = PredefinedMenuItem::separator;
         let (a, b, c) = (sep(), sep(), sep());
-        let items: [&dyn IsMenuItem; 16] = [
-            &self.status, &self.permission, &a, &self.mode.menu, &self.scale.menu, &self.rotation.menu, &self.fps.menu,
-            &self.quality.menu, &b, &self.overlay, &self.wifi, &self.auto, &self.connect, &self.forget, &c, &self.quit,
+        let items: [&dyn IsMenuItem; 18] = [
+            &self.status, &self.permission, &self.input_permission, &a, &self.mode.menu, &self.scale.menu, &self.rotation.menu, &self.fps.menu,
+            &self.quality.menu, &b, &self.touch, &self.overlay, &self.wifi, &self.auto, &self.connect, &self.forget, &c, &self.quit,
         ];
         let menu = Menu::with_items(&items)?;
         self.tray = Some(
@@ -218,7 +224,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         let _ = p.send_event(AppEvent::Menu(e.id));
     })));
 
-    let control = controller::start(settings.clone(), move |s| {
+    let p = event_loop.create_proxy();
+    let input = input::start(settings.touch, move |needed| {
+        let _ = p.send_event(AppEvent::InputPermission(needed));
+    });
+    let control = controller::start(settings.clone(), input, move |s| {
         let _ = proxy.send_event(AppEvent::Status(s));
     });
     let c = control.clone();
@@ -254,6 +264,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 log!("status: {s:?}");
                 ui.set_status(&s);
             }
+            Event::UserEvent(AppEvent::InputPermission(needed)) => ui.input_permission.set_enabled(needed),
             Event::UserEvent(AppEvent::Menu(id)) => {
                 if id == *ui.quit.id() {
                     control.quit();
@@ -262,6 +273,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 if id == *ui.permission.id() {
                     return platform::open_screen_settings();
+                }
+                if id == *ui.input_permission.id() {
+                    return platform::open_input_settings();
                 }
                 if id == *ui.connect.id() {
                     if let Some(a) = &adb {
@@ -295,6 +309,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 settings.overlay = ui.overlay.is_checked();
                 settings.auto_connect = ui.auto.is_checked();
                 settings.wifi = ui.wifi.is_checked();
+                settings.touch = ui.touch.is_checked();
                 if settings.wifi != old.wifi {
                     wifi = settings.wifi.then(|| Wifi::start(&host, &token)).flatten();
                     if wifi.is_none() {

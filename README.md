@@ -8,9 +8,10 @@ Use an Android tablet as a fast second screen for your Mac, over USB-C or Wi-Fi.
 - **Plug in and go.** The Mac app installs the tablet app, connects, and reconnects if the cable is bumped.
 - **Wi-Fi without setup.** Plugging the cable in once pairs the tablet. After that it finds your Mac by itself, and moves to USB whenever you plug it in.
 - **Encrypted**, over Wi-Fi and USB alike.
+- **Touch and pen** (off by default). Tap, drag, scroll and right-click with your fingers, or draw with an S Pen with pressure and tilt.
 - **Idle means idle.** When nothing on the screen changes, no video is sent.
 
-Built and tested with a Galaxy Tab S9 on Android 16 and an Apple silicon Mac. Windows, Linux, touch and pen are planned.
+Built and tested with a Galaxy Tab S9 on Android 16 and an Apple silicon Mac. Windows and Linux are planned.
 
 ## Speed
 
@@ -41,21 +42,37 @@ The tablet is now paired. For Wi-Fi, connect both to the same network and open T
 
 Everything else is in the menu bar icon: text size, refresh rate, quality, rotation lock and a performance display.
 
+## Touch and pen
+
+Turn on **Touch and S Pen** in the menu bar, then allow TabDisplay under **Accessibility** in the Mac's privacy settings.
+
+| On the tablet | On the Mac |
+|---|---|
+| Tap, double-tap | Click, double-click |
+| Drag one finger | Drag |
+| Hold, or tap with two fingers | Right-click |
+| Move two fingers | Scroll, with momentum |
+| Pen | Moves the pointer while hovering, draws with pressure and tilt |
+| Pen with its side button held | Right-click |
+
+Fingers are ignored while the pen is in use, so your palm can rest on the screen.
+
 ## Security
 
 - Every connection is encrypted and authenticated with [Noise](https://noiseprotocol.org) (`NNpsk0`, AES-256-GCM), using a random secret that the Mac app hands to the tablet through `adb`. Only paired tablets can connect.
 - The secret stays the same until you choose **Forget paired tablets**, which unpairs all of them.
 - With **Allow Wi-Fi** on, TabDisplay listens on port 27271 and announces the Mac on the local network. Turn it off to accept USB only.
+- With touch on, a paired tablet can control the Mac's pointer. It can't do that while touch is off.
 - USB debugging gives a computer you approve broad control of the tablet. Turn it off when you don't need it.
 
 ## How it works
 
 | Folder | What it does |
 |---|---|
-| `crates/core` | Protocol, encryption, sessions, flow control and statistics, shared by both ends |
+| `crates/core` | Protocol, encryption, sessions, gestures, flow control and statistics, shared by both ends |
 | `crates/desktop` | The menu bar app: settings, tablet setup, session control |
 | `crates/android` | Makes the core available to the tablet app |
-| `native/macos` | Virtual display, screen capture and video encoding, in Swift |
+| `native/macos` | Virtual display, screen capture, video encoding and pointer control, in Swift |
 | `android` | The tablet app, in Kotlin |
 
 macOS has no public API for virtual displays, so TabDisplay uses the private `CGVirtualDisplay`. A macOS update could break it.
@@ -68,7 +85,7 @@ You need Xcode, Rust with the `aarch64-linux-android` target, JDK 17, and the An
 scripts/build.sh
 ```
 
-The results go in `dist/`. Run the tests with `cargo test`, and measure the stream with `swift scripts/motion-test.swift` while a tablet is connected; the results are in `~/Library/Logs/TabDisplay.log`.
+The results go in `dist/`. Run the tests with `cargo test`, check touch and pen with `swift scripts/input-test.swift`, and measure the stream with `swift scripts/motion-test.swift` while a tablet is connected; the results are in `~/Library/Logs/TabDisplay.log`.
 
 Work happens on `dev`. Every push to `main` builds and publishes a release.
 

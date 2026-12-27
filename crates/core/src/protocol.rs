@@ -11,7 +11,7 @@
 
 use std::io::{self, Read};
 
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const HEADER_LEN: usize = 24;
 pub const TOKEN_LEN: usize = 32;
 /// Upper bound for one encoded frame.
@@ -35,6 +35,7 @@ pub enum Kind {
     Pong = 11,
     Settings = 12,
     Stats = 13,
+    Input = 14,
 }
 
 impl Kind {
@@ -53,6 +54,7 @@ impl Kind {
             11 => Pong,
             12 => Settings,
             13 => Stats,
+            14 => Input,
             _ => return None,
         })
     }
@@ -191,15 +193,17 @@ pub enum Orientation {
 pub struct ClientSettings {
     pub overlay: bool,
     pub orientation: Orientation,
+    /// Whether to send touches and pen readings.
+    pub touch: bool,
 }
 
 impl ClientSettings {
-    pub fn encode(&self) -> [u8; 2] {
-        [self.overlay as u8, self.orientation as u8]
+    pub fn encode(&self) -> [u8; 3] {
+        [self.overlay as u8, self.orientation as u8, self.touch as u8]
     }
 
     pub fn decode(b: &[u8]) -> io::Result<Self> {
-        if b.len() < 2 {
+        if b.len() < 3 {
             return Err(bad("short settings"));
         }
         Ok(Self {
@@ -209,6 +213,7 @@ impl ClientSettings {
                 2 => Orientation::Portrait,
                 _ => Orientation::Auto,
             },
+            touch: b[2] != 0,
         })
     }
 }
@@ -262,7 +267,7 @@ mod tests {
         assert_eq!(DisplayInfo::decode(&d.encode()).unwrap(), d);
         let c = StreamConfig { width: 1600, height: 2560, fps: 120, parameter_sets: vec![0, 0, 0, 1, 64] };
         assert_eq!(StreamConfig::decode(&c.encode()).unwrap(), c);
-        let s = ClientSettings { overlay: true, orientation: Orientation::Portrait };
+        let s = ClientSettings { overlay: true, orientation: Orientation::Portrait, touch: true };
         assert_eq!(ClientSettings::decode(&s.encode()).unwrap(), s);
     }
 

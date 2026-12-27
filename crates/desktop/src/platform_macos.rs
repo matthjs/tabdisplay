@@ -6,6 +6,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tabdisplay_core::host::Session;
+use tabdisplay_core::input::Action;
 use tabdisplay_core::protocol::{length_prefixed_to_annex_b, StreamConfig};
 
 type Ptr = *mut c_void;
@@ -17,6 +18,24 @@ unsafe extern "C" {
     fn td_main_display(w: *mut u32, h: *mut u32) -> u32;
     fn td_screen_permission(ask: bool) -> bool;
     fn td_open_screen_settings();
+    fn td_input_permission(ask: bool) -> bool;
+    fn td_open_input_settings();
+    fn td_display_size(display: u32, w: *mut f32, h: *mut f32);
+    #[allow(clippy::too_many_arguments)]
+    fn td_input_pointer(
+        display: u32,
+        kind: i32,
+        button: i32,
+        x: f32,
+        y: f32,
+        clicks: i32,
+        is_pen: bool,
+        pressure: f32,
+        tilt_x: f32,
+        tilt_y: f32,
+    );
+    fn td_input_proximity(near: bool, eraser: bool);
+    fn td_input_scroll(dx: f32, dy: f32, phase: i32);
     #[allow(clippy::too_many_arguments)]
     fn td_stream_start(
         display: u32,
@@ -92,6 +111,38 @@ pub fn screen_permission(ask: bool) -> bool {
 
 pub fn open_screen_settings() {
     unsafe { td_open_screen_settings() }
+}
+
+pub fn input_permission(ask: bool) -> bool {
+    unsafe { td_input_permission(ask) }
+}
+
+pub fn open_input_settings() {
+    unsafe { td_open_input_settings() }
+}
+
+/// A display's size in desktop points.
+pub fn display_size(display: u32) -> (f32, f32) {
+    let (mut w, mut h) = (0.0, 0.0);
+    unsafe { td_display_size(display, &mut w, &mut h) };
+    (w, h)
+}
+
+/// Carries out one action from the tablet.
+pub fn perform(display: u32, action: &Action) {
+    match *action {
+        Action::Pointer { kind, button, x, y, clicks, pen } => {
+            let p = pen.unwrap_or_default();
+            unsafe {
+                td_input_pointer(
+                    display, kind as i32, button as i32, x, y, clicks as i32,
+                    pen.is_some(), p.pressure, p.tilt_x, p.tilt_y,
+                )
+            }
+        }
+        Action::Scroll { dx, dy, phase } => unsafe { td_input_scroll(dx, dy, phase as i32) },
+        Action::Proximity { near, eraser } => unsafe { td_input_proximity(near, eraser) },
+    }
 }
 
 /// (ID, width, height) of the main display, in pixels.

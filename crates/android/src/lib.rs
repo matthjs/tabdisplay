@@ -55,7 +55,7 @@ pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_connect(
 
 /// Waits for the next message and returns its kind, or -1 once the connection
 /// is over. `meta` receives: video → sequence, length; config → width, height,
-/// frame rate; settings → overlay, orientation.
+/// frame rate; settings → overlay, orientation, touch.
 #[no_mangle]
 pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_next(
     env: JNIEnv, _: JClass, handle: jlong, meta: JLongArray,
@@ -66,7 +66,7 @@ pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_next(
         Ok(Incoming::Config(c)) => {
             (Kind::Config, [c.width as i64, c.height as i64, c.fps as i64], Some(c.parameter_sets))
         }
-        Ok(Incoming::Settings(s)) => (Kind::Settings, [s.overlay as i64, s.orientation as i64, 0], None),
+        Ok(Incoming::Settings(s)) => (Kind::Settings, [s.overlay as i64, s.orientation as i64, s.touch as i64], None),
         Ok(Incoming::Stats(s)) => (Kind::Stats, [0; 3], Some(s.into_bytes())),
         Err(_) => return -1,
     };
@@ -136,6 +136,19 @@ pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_requestKeyframe(
     if let Some(e) = entry(handle) {
         let _ = e.client.request_keyframe();
     }
+}
+
+/// Sends `len` bytes of input samples from a direct buffer.
+#[no_mangle]
+pub extern "system" fn Java_io_github_matthjs_tabdisplay_Native_input(env: JNIEnv, _: JClass, handle: jlong, buffer: JByteBuffer, len: jint) {
+    let (Some(e), Ok(p), Ok(cap)) =
+        (entry(handle), env.get_direct_buffer_address(&buffer), env.get_direct_buffer_capacity(&buffer))
+    else {
+        return;
+    };
+    // Kotlin fills this buffer on the same thread that calls us.
+    let samples = unsafe { std::slice::from_raw_parts(p, cap.min(len.max(0) as usize)) };
+    let _ = e.client.input(samples);
 }
 
 /// Unblocks `next` and forgets the connection.

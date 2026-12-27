@@ -7,6 +7,7 @@
 pub mod client;
 pub mod flow;
 pub mod host;
+pub mod input;
 pub mod priority;
 pub mod protocol;
 pub mod rate;
