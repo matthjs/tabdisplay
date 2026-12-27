@@ -1,0 +1,8 @@
+[package]
+name = "tabdisplay-core"
+description = "Platform-independent protocol, flow control and statistics for TabDisplay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

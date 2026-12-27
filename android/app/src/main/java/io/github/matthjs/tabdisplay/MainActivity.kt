@@ -1,0 +1,310 @@
+package io.github.matthjs.tabdisplay
+
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Bundle
+import android.os.Process
+import android.util.Log
+import android.view.Gravity
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlin.concurrent.thread
+import kotlin.math.roundToInt
+
+class MainActivity : Activity(), SurfaceHolder.Callback {
+    private data class Size(val w: Int, val h: Int)
+
+    private lateinit var root: FrameLayout
+    private lateinit var video: SurfaceView
+    private lateinit var veil: LinearLayout
+    private lateinit var message: TextView
+    private lateinit var statsView: TextView
+
+    private val lock = Any()
+    private var worker: Worker? = null
+    @Volatile private var token: ByteArray? = null
+    @Volatile private var size = Size(0, 0)
+    private var streamSize = Size(0, 0)
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        buildViews()
+        useFastestScreenMode()
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        token = parseToken(getPreferences(MODE_PRIVATE).getString("token", null))
+        readToken(intent)
+        say(if (token == null) getString(R.string.first_run) else getString(R.string.waiting))
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        readToken(intent)
+    }
+
+    /** The desktop passes a secret when it starts this app over USB. */
+    private fun readToken(intent: Intent?) {
+        val text = intent?.getStringExtra("token")
+        val new = parseToken(text) ?: return
+        token = new
+        getPreferences(MODE_PRIVATE).edit().putString("token", text).apply()
+    }
+
+    private fun parseToken(s: String?): ByteArray? {
+        if (s == null || !s.matches(Regex("[0-9a-f]{64}"))) return null
+        return s.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    }
+
+    private fun buildViews() {
+        video = SurfaceView(this).apply { holder.addCallback(this@MainActivity) }
+        message = TextView(this).apply {
+            setTextColor(0xFFB8BCC8.toInt())
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setLineSpacing(0f, 1.3f)
+        }
+        val title = TextView(this).apply {
+            text = getString(R.string.title)
+            setTextColor(Color.WHITE)
+            textSize = 34f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(16))
+        }
+        veil = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.BLACK)
+            setPadding(dp(32), dp(32), dp(32), dp(32))
+            addView(title)
+            addView(message)
+        }
+        statsView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xB0000000.toInt())
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            visibility = View.GONE
+        }
+        root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(video, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
+            addView(veil, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(statsView, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
+            addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ -> resized(Size(r - l, b - t)) }
+        }
+        setContentView(root)
+        window.setDecorFitsSystemWindows(false)
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+
+    private fun useFastestScreenMode() {
+        val d = display ?: return
+        val now = d.mode
+        val best = d.supportedModes
+            .filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }
+            .maxByOrNull { it.refreshRate } ?: return
+        window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId }
+    }
+
+    private fun maxRefreshRate() =
+        display?.supportedModes?.maxOf { it.refreshRate }?.roundToInt()?.coerceIn(30, 240) ?: 60
+
+    override fun onWindowFocusChanged(focused: Boolean) {
+        super.onWindowFocusChanged(focused)
+        if (focused) window.insetsController?.apply {
+            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsets.Type.systemBars())
+        }
+    }
+
+    private fun resized(new: Size) {
+        if (new.w <= 0 || new.h <= 0 || new == size) return
+        size = new
+        // Cover the old picture, which has the wrong shape, until a new one is in.
+        if (streamSize.w > 0) {
+            say("")
+            veil.visibility = View.VISIBLE
+        }
+        synchronized(lock) { worker }?.sizeChanged(new)
+    }
+
+    private fun say(text: String) {
+        message.text = text
+        veil.getChildAt(0).visibility = if (text.isEmpty()) View.INVISIBLE else View.VISIBLE
+    }
+
+    /** Shapes the video to the stream, leaving black bars when mirroring. */
+    private fun fitVideo(stream: Size) {
+        streamSize = stream
+        val s = size
+        if (s.w == 0 || stream.w == 0) return
+        val scale = minOf(s.w / stream.w.toFloat(), s.h / stream.h.toFloat())
+        val w = (stream.w * scale).roundToInt()
+        val h = (stream.h * scale).roundToInt()
+        val p = video.layoutParams
+        // A pixel or two off is rounding: fill the screen instead.
+        val full = s.w - w <= 2 && s.h - h <= 2
+        val (nw, nh) = if (full) MATCH_PARENT to MATCH_PARENT else w to h
+        if (p.width != nw || p.height != nh) {
+            p.width = nw
+            p.height = nh
+            video.layoutParams = p
+        }
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        synchronized(lock) {
+            worker?.stop()
+            worker = Worker(holder.surface).also { it.start() }
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        // The surface is unusable once this returns, so wait for the decoder.
+        synchronized(lock) {
+            worker?.stop()
+            worker = null
+        }
+    }
+
+    /** Connects, receives and reconnects for as long as the surface exists. */
+    private inner class Worker(private val surface: Surface) {
+        @Volatile private var running = true
+        @Volatile private var connection = 0L
+        private var decoder: Decoder? = null
+        private lateinit var thread: Thread
+
+        fun start() {
+            thread = thread(name = "td-receive") {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                while (running) {
+                    connectOnce()
+                    try {
+                        Thread.sleep(400)
+                    } catch (_: InterruptedException) {
+                    }
+                }
+            }
+        }
+
+        fun stop() {
+            running = false
+            connection.let { if (it > 0) Native.close(it) }
+            thread.interrupt()
+            thread.join(1500)
+        }
+
+        fun sizeChanged(s: Size) {
+            val c = connection
+            if (c > 0) thread(name = "td-resize") { Native.sendDisplay(c, s.w, s.h, dpi(), maxRefreshRate()) }
+        }
+
+        private fun dpi() = resources.configuration.densityDpi
+
+        private fun ui(f: () -> Unit) = runOnUiThread { if (running) f() }
+
+        private fun connectOnce() {
+            val key = token ?: return
+            val s = size
+            if (s.w == 0) return
+            val c = Native.connect(PORT, key, s.w, s.h, dpi(), maxRefreshRate())
+            if (c <= 0) {
+                val text = when (c) {
+                    0L -> R.string.waiting
+                    -1L -> R.string.wrong_version
+                    else -> R.string.wrong_token
+                }
+                ui { say(getString(text)) }
+                return
+            }
+            connection = c
+            if (size != s) sizeChanged(size)
+            ui {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                say(getString(R.string.connected))
+            }
+            try {
+                receive(c)
+            } catch (e: Exception) {
+                Log.w("TabDisplay", "session ended", e)
+            } finally {
+                connection = 0
+                decoder?.release()
+                decoder = null
+                Native.close(c)
+                ui {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    streamSize = Size(0, 0)
+                    statsView.visibility = View.GONE
+                    veil.visibility = View.VISIBLE
+                    say(getString(R.string.waiting))
+                }
+            }
+        }
+
+        private fun receive(c: Long) {
+            val meta = LongArray(3)
+            while (running) {
+                when (Native.next(c, meta)) {
+                    Native.VIDEO -> {
+                        val len = meta[1].toInt()
+                        val ok = decoder?.receive(meta[0], len) ?: Native.skipVideo(c, len)
+                        if (!ok) return
+                    }
+                    Native.CONFIG -> {
+                        val stream = Size(meta[0].toInt(), meta[1].toInt())
+                        val fps = meta[2].toInt()
+                        decoder?.release()
+                        decoder = null
+                        surface.setFrameRate(fps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                        ui { fitVideo(stream) }
+                        decoder = Decoder(c, surface, stream.w, stream.h, fps, Native.takeBytes(c) ?: return) {
+                            ui { veil.visibility = View.GONE }
+                        }
+                    }
+                    Native.SETTINGS -> {
+                        val show = meta[0] != 0L
+                        val turn = when (meta[1]) {
+                            1L -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                            2L -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                            else -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                        }
+                        ui {
+                            if (!show) statsView.visibility = View.GONE
+                            requestedOrientation = turn
+                        }
+                    }
+                    Native.STATS -> {
+                        val text = String(Native.takeBytes(c) ?: return)
+                        ui {
+                            statsView.text = text
+                            statsView.visibility = View.VISIBLE
+                        }
+                    }
+                    else -> return
+                }
+            }
+        }
+    }
+
+    private companion object {
+        const val PORT = 27270
+    }
+}

@@ -1,0 +1,8 @@
+<resources>
+    <string name="title" translatable="false">TabDisplay</string>
+    <string name="first_run">Open TabDisplay on your computer, then connect this tablet with a USB cable.</string>
+    <string name="waiting">Waiting for your computer.\nCheck that TabDisplay is open there and the USB cable is connected.</string>
+    <string name="connected">Connected. Starting the display…</string>
+    <string name="wrong_version">The tablet and computer apps are different versions.\nUpdate both to the same one.</string>
+    <string name="wrong_token">This tablet is set up for another computer.\nIn the TabDisplay menu on this one, choose Connect now.</string>
+</resources>
